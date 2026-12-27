@@ -1,0 +1,134 @@
+namespace ktx
+
+priv fn build_uastc_ktx2(w: u32, h: u32, sc: u32, bp0: u8, tf: u8, move payload: Vec<u8>, uncomp_len: u64, layers: u32, faces: u32) -> Vec<u8> {
+    let dfd_off: u64 = 80 + 24
+    let data_off = dfd_off + 44
+    let out = std.bytes.Bytes.new()
+    let magic: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+    out.push_bytes(magic)
+    out.push_u32_le(0)       // vkFormat = 0 (BasisU)
+    out.push_u32_le(1)       // typeSize = 1
+    out.push_u32_le(w)
+    out.push_u32_le(h)
+    out.push_u32_le(0)       // pixelDepth = 0
+    out.push_u32_le(layers)  // layerCount
+    out.push_u32_le(faces)   // faceCount
+    out.push_u32_le(1)       // levelCount = 1
+    out.push_u32_le(sc)
+    out.push_u32_le(dfd_off.to_u32())
+    out.push_u32_le(44)      // dfdByteLength = 44
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    // Level index 0
+    out.push_u64_le(data_off)
+    out.push_u64_le(payload.len())
+    out.push_u64_le(uncomp_len)
+    // Valid 44-byte Khronos UASTC DFD (vendorId = 0x12345 tests 17-bit packing, descriptorType = 0x002)
+    out.push_u32_le(44)
+    out.push_u32_le((0x0002 << 17) | 0x12345)
+    out.push_u16_le(2)       // versionNumber
+    out.push_u16_le(40)      // descriptorBlockSize = 44 - 4
+    out.push_byte(166)       // colorModel = UASTC
+    out.push_byte(1)         // colorPrimaries
+    out.push_byte(tf)        // transferFunction
+    out.push_byte(0)         // flags
+    out.push_byte(3)         // texelBlockDim0 (4)
+    out.push_byte(3)         // texelBlockDim1 (4)
+    out.push_byte(0)         // texelBlockDim2 (1)
+    out.push_byte(0)         // texelBlockDim3 (1)
+    out.push_byte(bp0)       // bytesPlane0
+    for _ in 0..23 { out.push_byte(0) }
+    out.push_bytes(payload.view_of())
+    out.into_vec()
+}
+
+priv fn make_solid_block(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let blk = std.bytes.Bytes.zeroed(16).into_vec()
+    let bits: u64 = 0x17 | (r.to_u64() << 5) | (g.to_u64() << 13) | (b.to_u64() << 21) | (a.to_u64() << 29)
+    for i in 0..8 { blk[i] = ((bits >> (i * 8).to_u8()) & 0xFF).to_u8() }
+    blk
+}
+
+test "uastc solid-color mode 8, non-multiple-of-4 edges, and invalid mode 19" {
+    let blk = make_solid_block(0x12, 0x34, 0x56, 0x78)
+    let out: [u8; 64] = [0u8; 64]
+    decode_uastc_block(blk.view_of(), mut out)?
+    for i in 0..16 {
+        assert out[i * 4] == 0x12 && out[i * 4 + 1] == 0x34 && out[i * 4 + 2] == 0x56 && out[i * 4 + 3] == 0x78
+    }
+    // Non-multiple-of-4 image edge clipping (5x3 uses 2x1 blocks -> 32 bytes)
+    let two_blks = std.bytes.Bytes.new()
+    two_blks.push_bytes(make_solid_block(255, 0, 0, 255).view_of())
+    two_blks.push_bytes(make_solid_block(0, 0, 255, 255).view_of())
+    let img = decode_uastc_image(two_blks.view_of(), 5, 3)?
+    assert img.w == 5 && img.h == 3 && img.pixels.len() == 60
+    assert img.pixels[0] == 255 && img.pixels[4 * 4 + 2] == 255
+
+    // Mode 19 (0x45) must fail cleanly
+    let bad_blk: [u8; 16] = [0u8; 16]
+    bad_blk[0] = 0x45
+    let r_bad = try { decode_uastc_block(bad_blk, mut out)? }
+    assert r_bad.is_err()
+}
+
+test "ktx2 header, DFD 17-bit vendorId, Zstd bomb rejection, and level_dimensions shift safety" {
+    // Empty, bad magic, huge dims
+    let empty: [u8; 12] = [0u8; 12]
+    assert (try { parse_header(empty, Limits.default())? }).is_err()
+    let bad: [u8; 80] = [0u8; 80]
+    assert (try { parse_header(bad, Limits.default())? }).is_err()
+    let magic: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+    let big: [u8; 104] = [0u8; 104]
+    for i in 0..12 { big[i] = magic[i] }
+    std.bytes.store_u32_le_slice(mut big, 16, 1)
+    std.bytes.store_u32_le_slice(mut big, 20, 100000)
+    std.bytes.store_u32_le_slice(mut big, 24, 100000)
+    std.bytes.store_u32_le_slice(mut big, 36, 1)
+    std.bytes.store_u32_le_slice(mut big, 40, 1)
+    assert (try { parse_header(big, Limits.default())? }).is_err()
+
+    // Valid uncompressed (NONE) UASTC + 17-bit vendorId & 15-bit descriptorType check
+    let blk = make_solid_block(10, 20, 30, 255)
+    let none_ktx = build_uastc_ktx2(4, 4, SUPERCOMP_NONE, 16, TRANSFER_SRGB, move blk, 16, 0, 1)
+    let hdr = parse_header(none_ktx.view_of(), Limits.default())?
+    let dfd = match hdr.dfd { .Some(d) => d, .None => { assert false; return } }
+    assert dfd.vendor_id == 0x12345 && dfd.descriptor_type == 2
+    assert level_dimensions(hdr, 64).0 == 1 && level_dimensions(hdr, 64).1 == 1
+    let img = decode_rgba8(none_ktx.view_of(), Limits.default())?
+    assert img.pixels[0] == 10 && img.pixels[1] == 20 && img.pixels[2] == 30
+
+    // Zstd valid round-trip with bytesPlane0 = 0 (common Khronos output)
+    let z_blk = std.compress.zstd.compress(make_solid_block(200, 100, 50, 255).view_of())
+    let z_ktx = build_uastc_ktx2(4, 4, SUPERCOMP_ZSTD, 0, TRANSFER_LINEAR, move z_blk, 16, 0, 1)
+    let z_img = decode_rgba8(z_ktx.view_of(), Limits.default())?
+    assert z_img.pixels[0] == 200 && z_img.pixels[1] == 100 && z_img.pixels[2] == 50
+
+    // Zstd bomb: claiming uncompressedByteLength = 256 MiB for a 4x4 (16 B) image must be rejected
+    let bomb_z = std.compress.zstd.compress(make_solid_block(1, 2, 3, 4).view_of())
+    let bomb_ktx = build_uastc_ktx2(4, 4, SUPERCOMP_ZSTD, 0, TRANSFER_LINEAR, move bomb_z, 268435456, 0, 1)
+    assert (try { decode_rgba8(bomb_ktx.view_of(), Limits.default())? }).is_err()
+
+    // Invalid transferFunction=99 rejected; non-square cubemap rejected
+    let bad_tf = build_uastc_ktx2(4, 4, SUPERCOMP_NONE, 16, 99, make_solid_block(0, 0, 0, 255), 16, 0, 1)
+    assert (try { decode_rgba8(bad_tf.view_of(), Limits.default())? }).is_err()
+    let bad_cube = build_uastc_ktx2(8, 4, SUPERCOMP_NONE, 16, TRANSFER_LINEAR, std.bytes.Bytes.zeroed(192).into_vec(), 192, 0, 6)
+    assert (try { parse_header(bad_cube.view_of(), Limits.default())? }).is_err()
+}
+
+test "multi-layer and cubemap face slicing" {
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(make_solid_block(10, 0, 0, 255).view_of()) // layer 0, face 0
+    payload.push_bytes(make_solid_block(0, 20, 0, 255).view_of()) // layer 0, face 1
+    payload.push_bytes(make_solid_block(0, 0, 30, 255).view_of())
+    payload.push_bytes(make_solid_block(40, 40, 0, 255).view_of())
+    payload.push_bytes(make_solid_block(0, 50, 50, 255).view_of())
+    payload.push_bytes(make_solid_block(60, 0, 60, 255).view_of()) // layer 0, face 5
+    let cube = build_uastc_ktx2(4, 4, SUPERCOMP_NONE, 16, TRANSFER_LINEAR, payload.into_vec(), 96, 0, 6)
+    let f1 = decode_uastc_level(cube.view_of(), 0, 0, 1, Limits.default())?
+    let f5 = decode_uastc_level(cube.view_of(), 0, 0, 5, Limits.default())?
+    assert f1.pixels[1] == 20 && f5.pixels[0] == 60 && f5.pixels[2] == 60
+    assert (try { decode_uastc_level(cube.view_of(), 0, 0, 6, Limits.default())? }).is_err()
+    assert (try { decode_uastc_level(cube.view_of(), 1, 0, 0, Limits.default())? }).is_err()
+}

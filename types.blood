@@ -1,0 +1,90 @@
+namespace ktx
+
+pub const SUPERCOMP_NONE: u32 = 0
+pub const SUPERCOMP_BASIS_LZ: u32 = 1
+pub const SUPERCOMP_ZSTD: u32 = 2
+
+pub const COLOR_MODEL_ETC1S: u8 = 163
+pub const COLOR_MODEL_UASTC: u8 = 166
+
+pub const TRANSFER_LINEAR: u8 = 1
+pub const TRANSFER_SRGB: u8 = 2
+
+pub struct Error {
+    pub message: str
+}
+
+pub fn Error.new(move message: str) -> Error {
+    Error { message }
+}
+
+@derive(Copy)
+pub struct Limits {
+    pub max_dim: u32
+    pub max_levels: u32
+    pub max_layers_faces: u32
+    pub max_uncompressed_bytes: u64
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_dim: 16384,
+        max_levels: 16,
+        max_layers_faces: 256,
+        max_uncompressed_bytes: 268435456, // 256 MiB per level
+    }
+}
+
+@derive(Copy)
+pub struct LevelIndex {
+    pub byte_offset: u64
+    pub byte_length: u64
+    pub uncompressed_byte_length: u64
+}
+
+@derive(Copy)
+pub struct DataFormatDesc {
+    pub vendor_id: u32
+    pub descriptor_type: u16
+    pub version_number: u16
+    pub color_model: u8
+    pub color_primaries: u8
+    pub transfer_function: u8
+    pub flags: u8
+    pub block_dim_x: u8
+    pub block_dim_y: u8
+    pub block_dim_z: u8
+    pub block_dim_w: u8
+    pub bytes_plane0: u8
+}
+
+pub struct Header {
+    pub vk_format: u32
+    pub type_size: u32
+    pub pixel_width: u32
+    pub pixel_height: u32
+    pub pixel_depth: u32
+    pub layer_count: u32
+    pub face_count: u32
+    pub level_count: u32
+    pub supercompression_scheme: u32
+    pub dfd_offset: u32
+    pub dfd_length: u32
+    pub kvd_offset: u32
+    pub kvd_length: u32
+    pub sgd_offset: u64
+    pub sgd_length: u64
+    pub dfd: Option<DataFormatDesc>
+    pub levels: Vec<LevelIndex>
+}
+
+pub struct Image {
+    pub w: u32
+    pub h: u32
+    pub pixels: Vec<u8>
+}
+
+pub fn checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 { return .Some(0) }
+    if b > u64.MAX / a { .None } else { .Some(a * b) }
+}

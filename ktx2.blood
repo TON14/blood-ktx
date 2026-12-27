@@ -1,0 +1,355 @@
+namespace ktx
+
+// Pure-Blood KTX2 container parser, validator, DFD reader, Zstd level decompressor
+// (via std.compress.zstd), and UASTC -> RGBA8 transcoder (caps: [], zero FFI).
+
+priv const KTX2_MAGIC: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+priv const KTX2_HEADER_SIZE: u64 = 80
+priv const KTX2_LEVEL_INDEX_SIZE: u64 = 24
+
+@derive(Copy)
+priv struct Span {
+    start: u64
+    end: u64
+}
+
+priv fn ld_u16(b: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_le(b, off)
+}
+
+priv fn ld_u32(b: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(b, off)
+}
+
+priv fn ld_u64(b: [u8], off: u64) -> u64 {
+    let lo = std.bytes.load_u32_le(b, off).to_u64()
+    let hi = std.bytes.load_u32_le(b, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn check_span(total: u64, off: u64, len: u64) -> bool {
+    off <= total && len <= total - off
+}
+
+priv fn max_mip_levels(w: u32, h: u32, d: u32) -> u32 {
+    let m = std.num.max<u32>(w, std.num.max<u32>(h, d))
+    let levels: u32 = 1
+    let cur = m
+    while cur > 1 {
+        cur = cur >> 1
+        levels = levels + 1
+    }
+    levels
+}
+
+priv fn check_non_overlapping(mut spans: Vec<Span>) fails { Error } {
+    if spans.len() <= 1 { return }
+    spans.sort_by({ a: Span, b: Span =>
+        if a.start < b.start { std.Ordering.Less }
+        else if a.start > b.start { std.Ordering.Greater }
+        else if a.end < b.end { std.Ordering.Less }
+        else if a.end > b.end { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    for i in 1..spans.len() {
+        if spans[i - 1].end > spans[i].start {
+            fail Error.new("KTX2 sections or mip levels overlap")
+        }
+    }
+}
+
+priv fn parse_dfd(bytes: [u8], off: u64, len: u64) -> DataFormatDesc fails { Error } {
+    if !check_span(bytes.len(), off, len) || len < 28 {
+        fail Error.new("invalid or truncated KTX2 DFD section")
+    }
+    let total_size = ld_u32(bytes, off).to_u64()
+    if total_size != len {
+        fail Error.new("KTX2 DFD totalSize must equal dfdByteLength")
+    }
+    // Khronos DFD 1.3 word 1: bits 0..16 = vendorId (17 bits), bits 17..31 = descriptorType (15 bits)
+    let w1 = ld_u32(bytes, off + 4)
+    let vendor_id = w1 & 0x1FFFF
+    let descriptor_type = (w1 >> 17).to_u16()
+    let version_number = ld_u16(bytes, off + 8)
+    let desc_size = ld_u16(bytes, off + 10).to_u64()
+    if desc_size != total_size - 4 || desc_size < 24 || ((desc_size - 24) % 16) != 0 {
+        fail Error.new("KTX2 DFD descriptorBlockSize invalid")
+    }
+    DataFormatDesc {
+        vendor_id,
+        descriptor_type,
+        version_number,
+        color_model: bytes[off + 12],
+        color_primaries: bytes[off + 13],
+        transfer_function: bytes[off + 14],
+        flags: bytes[off + 15],
+        block_dim_x: bytes[off + 16],
+        block_dim_y: bytes[off + 17],
+        block_dim_z: bytes[off + 18],
+        block_dim_w: bytes[off + 19],
+        bytes_plane0: bytes[off + 20],
+    }
+}
+
+pub fn parse_header(bytes: [u8], limits: Limits) -> Header fails { Error } {
+    if bytes.len() < KTX2_HEADER_SIZE {
+        fail Error.new("KTX2 file smaller than 80-byte header")
+    }
+    for i in 0..12 {
+        if bytes[i] != KTX2_MAGIC[i] {
+            fail Error.new("invalid KTX2 magic identifier")
+        }
+    }
+    let vk_format = ld_u32(bytes, 12)
+    let type_size = ld_u32(bytes, 16)
+    let pixel_width = ld_u32(bytes, 20)
+    let pixel_height = ld_u32(bytes, 24)
+    let pixel_depth = ld_u32(bytes, 28)
+    let layer_count = ld_u32(bytes, 32)
+    let face_count = ld_u32(bytes, 36)
+    let level_count = ld_u32(bytes, 40)
+    let supercompression_scheme = ld_u32(bytes, 44)
+    let dfd_offset = ld_u32(bytes, 48)
+    let dfd_length = ld_u32(bytes, 52)
+    let kvd_offset = ld_u32(bytes, 56)
+    let kvd_length = ld_u32(bytes, 60)
+    let sgd_offset = ld_u64(bytes, 64)
+    let sgd_length = ld_u64(bytes, 72)
+
+    if vk_format == 0 && type_size != 1 {
+        fail Error.new("KTX2 typeSize must be 1 when vkFormat is UNDEFINED (0)")
+    }
+    if pixel_width == 0 || pixel_width > limits.max_dim || pixel_height > limits.max_dim || pixel_depth > limits.max_dim {
+        fail Error.new("KTX2 dimensions out of limits")
+    }
+    if pixel_depth > 0 && (pixel_height == 0 || face_count == 6) {
+        fail Error.new("KTX2 invalid 3D texture dimensions or faceCount")
+    }
+    if face_count != 1 && face_count != 6 {
+        fail Error.new("KTX2 faceCount must be 1 or 6")
+    }
+    if face_count == 6 && (pixel_height == 0 || pixel_width != pixel_height) {
+        fail Error.new("KTX2 cubemap must be non-empty square")
+    }
+    let actual_levels = std.num.max<u32>(1, level_count)
+    let max_mips = max_mip_levels(pixel_width, pixel_height, pixel_depth)
+    if actual_levels > limits.max_levels || actual_levels > max_mips {
+        fail Error.new("KTX2 levelCount exceeds maximum possible mip count or limit")
+    }
+    let actual_layers = std.num.max<u32>(1, layer_count)
+    if actual_layers.to_u64() * face_count.to_u64() > limits.max_layers_faces.to_u64() {
+        fail Error.new("KTX2 layerCount * faceCount exceeds limit")
+    }
+    if dfd_length == 0 {
+        fail Error.new("KTX2 requires a non-empty DFD section")
+    }
+    if (supercompression_scheme == SUPERCOMP_NONE || supercompression_scheme == SUPERCOMP_ZSTD) && sgd_length != 0 {
+        fail Error.new("KTX2 SGD must be empty for supercompression NONE/ZSTD")
+    }
+
+    let idx_bytes = actual_levels.to_u64() * KTX2_LEVEL_INDEX_SIZE
+    let min_data_off = KTX2_HEADER_SIZE + idx_bytes
+    if !check_span(bytes.len(), KTX2_HEADER_SIZE, idx_bytes) {
+        fail Error.new("KTX2 level index truncated")
+    }
+    let spans: Vec<Span> = []
+    if dfd_offset.to_u64() < min_data_off || !check_span(bytes.len(), dfd_offset.to_u64(), dfd_length.to_u64()) {
+        fail Error.new("KTX2 DFD out of bounds")
+    }
+    spans.push(Span { start: dfd_offset.to_u64(), end: dfd_offset.to_u64() + dfd_length.to_u64() })
+    if kvd_length > 0 {
+        if kvd_offset.to_u64() < min_data_off || !check_span(bytes.len(), kvd_offset.to_u64(), kvd_length.to_u64()) {
+            fail Error.new("KTX2 KVD out of bounds")
+        }
+        spans.push(Span { start: kvd_offset.to_u64(), end: kvd_offset.to_u64() + kvd_length.to_u64() })
+    }
+    if sgd_length > 0 {
+        if sgd_offset < min_data_off || !check_span(bytes.len(), sgd_offset, sgd_length) {
+            fail Error.new("KTX2 SGD out of bounds")
+        }
+        spans.push(Span { start: sgd_offset, end: sgd_offset + sgd_length })
+    }
+
+    let levels: Vec<LevelIndex> = Vec.with_capacity<LevelIndex>(actual_levels.to_u64())
+    for i in 0..actual_levels.to_u64() {
+        let base = KTX2_HEADER_SIZE + i * KTX2_LEVEL_INDEX_SIZE
+        let bo = ld_u64(bytes, base)
+        let bl = ld_u64(bytes, base + 8)
+        let ul = ld_u64(bytes, base + 16)
+        if bo < min_data_off || bl == 0 || !check_span(bytes.len(), bo, bl) {
+            fail Error.new("KTX2 level payload out of bounds or empty")
+        }
+        if ul > limits.max_uncompressed_bytes {
+            fail Error.new("KTX2 level uncompressed size exceeds limit")
+        }
+        if supercompression_scheme == SUPERCOMP_NONE && ul != bl {
+            fail Error.new("KTX2 uncompressedByteLength must equal byteLength when supercompression is NONE")
+        }
+        if supercompression_scheme == SUPERCOMP_ZSTD && ul == 0 {
+            fail Error.new("KTX2 Zstd uncompressedByteLength must be positive")
+        }
+        spans.push(Span { start: bo, end: bo + bl })
+        levels.push(LevelIndex { byte_offset: bo, byte_length: bl, uncompressed_byte_length: ul })
+    }
+    check_non_overlapping(mut spans)?
+
+    let dfd = parse_dfd(bytes, dfd_offset.to_u64(), dfd_length.to_u64())?
+    Header {
+        vk_format,
+        type_size,
+        pixel_width,
+        pixel_height,
+        pixel_depth,
+        layer_count,
+        face_count,
+        level_count,
+        supercompression_scheme,
+        dfd_offset,
+        dfd_length,
+        kvd_offset,
+        kvd_length,
+        sgd_offset,
+        sgd_length,
+        dfd: .Some(dfd),
+        levels,
+    }
+}
+
+pub fn level_dimensions(hdr: Header, level: u32) -> (u32, u32) {
+    if level >= 32 {
+        return (1, 1)
+    }
+    let w = std.num.max<u32>(1, hdr.pixel_width >> level)
+    let h = if hdr.pixel_height == 0 { 1 } else { std.num.max<u32>(1, hdr.pixel_height >> level) }
+    (w, h)
+}
+
+pub fn is_uastc(hdr: Header) -> bool {
+    match hdr.dfd {
+        .Some(d) => hdr.vk_format == 0 && d.color_model == COLOR_MODEL_UASTC,
+        .None => false,
+    }
+}
+
+pub fn is_etc1s(hdr: Header) -> bool {
+    match hdr.dfd {
+        .Some(d) => hdr.vk_format == 0 && d.color_model == COLOR_MODEL_ETC1S,
+        .None => false,
+    }
+}
+
+pub fn extract_level_bytes(bytes: [u8], hdr: Header, level: u32, limits: Limits) -> Vec<u8> fails { Error } {
+    if level.to_u64() >= hdr.levels.len() {
+        fail Error.new("KTX2 level index out of range")
+    }
+    let li = hdr.levels[level.to_u64()]
+    if !check_span(bytes.len(), li.byte_offset, li.byte_length) {
+        fail Error.new("KTX2 level payload truncated")
+    }
+    let raw = bytes[li.byte_offset..(li.byte_offset + li.byte_length)]
+    if hdr.supercompression_scheme == SUPERCOMP_NONE {
+        if li.uncompressed_byte_length != li.byte_length {
+            fail Error.new("KTX2 level size mismatch for NONE supercompression")
+        }
+        let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+        out.push_bytes(raw)
+        return out
+    }
+    if hdr.supercompression_scheme == SUPERCOMP_ZSTD {
+        if li.uncompressed_byte_length == 0 || li.uncompressed_byte_length > limits.max_uncompressed_bytes {
+            fail Error.new("KTX2 Zstd uncompressedByteLength invalid or exceeds limit")
+        }
+        let out = try {
+            std.compress.zstd.decompress(raw, li.uncompressed_byte_length)?
+        } catch {
+            e => fail Error.new("KTX2 Zstd decompress failed: ${e}")
+        }
+        if out.len() != li.uncompressed_byte_length {
+            fail Error.new("KTX2 Zstd decompressed size mismatch")
+        }
+        return out
+    }
+    fail Error.new("unsupported KTX2 supercompression scheme (only NONE and ZSTD supported in v0.1.0)")
+}
+
+/// Decodes one `(level, layer, face)` of a UASTC KTX2 image (supercompression NONE or ZSTD) to RGBA8.
+/// Strictly validates expected level byte size *before* decompressing Zstd to block amplification bombs.
+pub fn decode_uastc_level(bytes: [u8], level: u32, layer: u32, face: u32, limits: Limits) -> Image fails { Error } {
+    let hdr = parse_header(bytes, limits)?
+    let dfd = match hdr.dfd {
+        .Some(d) => d,
+        .None => fail Error.new("KTX2 missing DFD"),
+    }
+    if hdr.vk_format != 0 || dfd.color_model != COLOR_MODEL_UASTC {
+        fail Error.new("KTX2 image is not UASTC (only UASTC colorModel=166 supported in v0.1.0)")
+    }
+    if hdr.dfd_length != 44 || dfd.block_dim_x != 3 || dfd.block_dim_y != 3 || dfd.block_dim_z != 0 || dfd.block_dim_w != 0 {
+        fail Error.new("KTX2 UASTC DFD must describe 4x4x1x1 blocks (44 bytes)")
+    }
+    if hdr.supercompression_scheme == SUPERCOMP_NONE && dfd.bytes_plane0 != 16 {
+        fail Error.new("KTX2 UASTC uncompressed bytesPlane0 must be 16")
+    }
+    if hdr.supercompression_scheme == SUPERCOMP_ZSTD && dfd.bytes_plane0 != 0 && dfd.bytes_plane0 != 16 {
+        fail Error.new("KTX2 UASTC Zstd bytesPlane0 must be 0 or 16")
+    }
+    if dfd.transfer_function != TRANSFER_LINEAR && dfd.transfer_function != TRANSFER_SRGB {
+        fail Error.new("KTX2 unsupported transferFunction")
+    }
+    if hdr.level_count == 0 {
+        fail Error.new("KTX2 block-compressed UASTC requires explicit levelCount >= 1")
+    }
+    if hdr.pixel_height == 0 || hdr.pixel_depth != 0 {
+        fail Error.new("KTX2 UASTC decode requires 2D or cubemap image (pixelHeight > 0, pixelDepth == 0)")
+    }
+    if level.to_u64() >= hdr.levels.len() {
+        fail Error.new("KTX2 level index out of range")
+    }
+    let actual_layers = std.num.max<u32>(1, hdr.layer_count)
+    if layer >= actual_layers || face >= hdr.face_count {
+        fail Error.new("KTX2 layer or face index out of range")
+    }
+    let (w, h) = level_dimensions(hdr, level)
+    let bw = (w.to_u64() + 3) / 4
+    let bh = (h.to_u64() + 3) / 4
+    let slice_bytes = match checked_mul(bw, bh) {
+        .Some(n) => match checked_mul(n, 16) {
+            .Some(b) => b,
+            .None => fail Error.new("UASTC slice size overflow"),
+        },
+        .None => fail Error.new("UASTC slice size overflow"),
+    }
+    let total_slices = match checked_mul(actual_layers.to_u64(), hdr.face_count.to_u64()) {
+        .Some(s) => s,
+        .None => fail Error.new("UASTC slice count overflow"),
+    }
+    let expected_level_bytes = match checked_mul(total_slices, slice_bytes) {
+        .Some(e) => e,
+        .None => fail Error.new("UASTC expected level size overflow"),
+    }
+    let li = hdr.levels[level.to_u64()]
+    if li.uncompressed_byte_length != expected_level_bytes {
+        fail Error.new("KTX2 level uncompressedByteLength does not match UASTC dimensions")
+    }
+    let slice_idx = layer.to_u64() * hdr.face_count.to_u64() + face.to_u64()
+    let slice_off = slice_idx * slice_bytes
+
+    if hdr.supercompression_scheme == SUPERCOMP_NONE {
+        if li.byte_length != expected_level_bytes || !check_span(bytes.len(), li.byte_offset, expected_level_bytes) {
+            fail Error.new("KTX2 uncompressed level byteLength mismatch")
+        }
+        let abs_off = li.byte_offset + slice_off
+        return decode_uastc_image(bytes[abs_off..(abs_off + slice_bytes)], w, h)?
+    }
+    if hdr.supercompression_scheme == SUPERCOMP_ZSTD {
+        let level_data = extract_level_bytes(bytes, hdr, level, limits)?
+        if !check_span(level_data.len(), slice_off, slice_bytes) {
+            fail Error.new("KTX2 UASTC slice out of bounds")
+        }
+        return decode_uastc_image(level_data.view_of()[slice_off..(slice_off + slice_bytes)], w, h)?
+    }
+    fail Error.new("unsupported KTX2 supercompression scheme (only NONE and ZSTD supported in v0.1.0)")
+}
+
+pub fn decode_rgba8(bytes: [u8], limits: Limits) -> Image fails { Error } {
+    decode_uastc_level(bytes, 0, 0, 0, limits)?
+}
