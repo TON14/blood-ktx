@@ -132,3 +132,334 @@ test "multi-layer and cubemap face slicing" {
     assert (try { decode_uastc_level(cube.view_of(), 0, 0, 6, Limits.default())? }).is_err()
     assert (try { decode_uastc_level(cube.view_of(), 1, 0, 0, Limits.default())? }).is_err()
 }
+
+priv struct BitWriter {
+    buf: Vec<u8>
+    acc: u64
+    bits: u32
+}
+
+priv fn bw_new() -> BitWriter {
+    BitWriter { buf: [], acc: 0, bits: 0 }
+}
+
+priv fn bw_put(mut w: BitWriter, val: u64, n: u32) {
+    let mask = if n >= 64 { u64.MAX } else { (1u64 << n.to_u8()) - 1 }
+    w.acc = w.acc | ((val & mask) << w.bits.to_u8())
+    w.bits = w.bits + n
+    while w.bits >= 8 {
+        w.buf.push((w.acc & 0xFF).to_u8())
+        w.acc = w.acc >> 8
+        w.bits = w.bits - 8
+    }
+}
+
+priv fn bw_finish(move w: BitWriter) -> Vec<u8> {
+    if w.bits > 0 {
+        w.buf.push((w.acc & 0xFF).to_u8())
+    }
+    w.buf
+}
+
+// Writes a minimal Huffman table where symbol `target_sym` has code_size = 1 (encoded bit 1),
+// using cl_len[0]=1 (code 0) and cl_len[1]=1 (code 1).
+priv fn write_const_huff_sym(mut w: BitWriter, target_sym: u64) {
+    // HUFF_SORTED_CL index of 1 is 18; use cl_len[0]=1 (code 0), cl_len[1]=1 (code 1)
+    let used = target_sym + 1
+    bw_put(mut w, used, 14)
+    bw_put(mut w, 19, 5) // indices 0..18 include 0 (idx 4) and 1 (idx 18)
+    for i in 0..19 {
+        let len: u64 = if i == 4 || i == 18 { 1 } else { 0 }
+        bw_put(mut w, len, 3)
+    }
+    for s in 0..used {
+        if s == target_sym {
+            bw_put(mut w, 1, 1) // cl sym 1 -> code_size[s] = 1
+        } else {
+            bw_put(mut w, 0, 1) // cl sym 0 -> code_size[s] = 0
+        }
+    }
+}
+
+priv fn build_etc1s_ktx2_ex(
+    w: u32,
+    h: u32,
+    has_alpha: bool,
+    ch0: u8,
+    ch1: u8,
+    img_flags: u32,
+    kvd: [u8],
+    uncomp_len: u64,
+    bp0: u8,
+    alpha_off: u32,
+    alpha_len: u32,
+    slice_bytes: [u8],
+    sgd_align: bool,
+) -> Vec<u8> {
+    // 1 endpoint (r=16,g=16,b=16,inten=0 -> expand_c5(16)=132, delta[0]=-8 -> 124), 1 raw selector [0,0,0,0]
+    let ep_w = bw_new()
+    write_const_huff_sym(mut ep_w, 0) // m0
+    write_const_huff_sym(mut ep_w, 0) // m1
+    write_const_huff_sym(mut ep_w, 0) // m2
+    write_const_huff_sym(mut ep_w, 0) // mi
+    bw_put(mut ep_w, 0, 1) // grayscale = false
+    bw_put(mut ep_w, 0, 1) // di = 0
+    bw_put(mut ep_w, 0, 1) // dr = 0
+    bw_put(mut ep_w, 0, 1) // dg = 0
+    bw_put(mut ep_w, 0, 1) // db = 0
+    let ep_bytes = bw_finish(move ep_w)
+
+    let sel_w = bw_new()
+    bw_put(mut sel_w, 0, 1) // global = false
+    bw_put(mut sel_w, 0, 1) // hybrid = false
+    bw_put(mut sel_w, 1, 1) // raw = true
+    bw_put(mut sel_w, 0, 8)
+    bw_put(mut sel_w, 0, 8)
+    bw_put(mut sel_w, 0, 8)
+    bw_put(mut sel_w, 0, 8)
+    let sel_bytes = bw_finish(move sel_w)
+
+    let tab_w = bw_new()
+    write_const_huff_sym(mut tab_w, 255) // endpoint_pred_model: sym 255 (all 3 = delta)
+    write_const_huff_sym(mut tab_w, 0)   // delta_endpoint_model: sym 0
+    write_const_huff_sym(mut tab_w, 0)   // selector_model: sym 0
+    write_const_huff_sym(mut tab_w, 0)   // selector_hist_rle_model: sym 0
+    bw_put(mut tab_w, 1, 13)             // selector_hist_size = 1
+    let tab_bytes = bw_finish(move tab_w)
+
+    let dfd_len: u32 = if has_alpha { 60 } else { 44 }
+    let dfd_off: u64 = 80 + 24
+    let kvd_off: u64 = if kvd.len() > 0 { dfd_off + dfd_len.to_u64() } else { 0 }
+    let after_kvd: u64 = dfd_off + dfd_len.to_u64() + kvd.len()
+    let sgd_pad: u64 = if sgd_align { (8 - (after_kvd & 7)) & 7 } else { 0 }
+    let sgd_off: u64 = after_kvd + sgd_pad
+    let sgd_len: u64 = 40 + ep_bytes.len() + sel_bytes.len() + tab_bytes.len()
+    let data_off: u64 = sgd_off + sgd_len
+
+    let out = std.bytes.Bytes.new()
+    let magic: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+    out.push_bytes(magic)
+    out.push_u32_le(0)
+    out.push_u32_le(1)
+    out.push_u32_le(w)
+    out.push_u32_le(h)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(1)
+    out.push_u32_le(1)
+    out.push_u32_le(SUPERCOMP_BASIS_LZ)
+    out.push_u32_le(dfd_off.to_u32())
+    out.push_u32_le(dfd_len)
+    out.push_u32_le(kvd_off.to_u32())
+    out.push_u32_le(kvd.len().to_u32())
+    out.push_u64_le(sgd_off)
+    out.push_u64_le(sgd_len)
+    // Level index 0
+    out.push_u64_le(data_off)
+    out.push_u64_le(slice_bytes.len())
+    out.push_u64_le(uncomp_len)
+    // DFD header (28 bytes) + 1 or 2 sample descriptors (16 bytes each)
+    out.push_u32_le(dfd_len)
+    out.push_u32_le(0)
+    out.push_u16_le(2)
+    out.push_u16_le((dfd_len - 4).to_u16())
+    out.push_byte(COLOR_MODEL_ETC1S)
+    out.push_byte(1)
+    out.push_byte(TRANSFER_SRGB)
+    out.push_byte(0)
+    out.push_byte(3)
+    out.push_byte(3)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(bp0)
+    for _ in 0..7 { out.push_byte(0) } // bytesPlane1..7
+    // Sample 0
+    out.push_u16_le(0)
+    out.push_byte(63)
+    out.push_byte(ch0)
+    for _ in 0..12 { out.push_byte(0) }
+    if has_alpha {
+        // Sample 1
+        out.push_u16_le(64)
+        out.push_byte(63)
+        out.push_byte(ch1)
+        for _ in 0..12 { out.push_byte(0) }
+    }
+    if kvd.len() > 0 { out.push_bytes(kvd) }
+    for _ in 0..sgd_pad { out.push_byte(0) }
+    // SGD header (20 bytes) + 1 image desc (20 bytes)
+    out.push_u16_le(1) // endpointCount
+    out.push_u16_le(1) // selectorCount
+    out.push_u32_le(ep_bytes.len().to_u32())
+    out.push_u32_le(sel_bytes.len().to_u32())
+    out.push_u32_le(tab_bytes.len().to_u32())
+    out.push_u32_le(0) // extendedByteLength
+    out.push_u32_le(img_flags)
+    out.push_u32_le(0) // rgb_off
+    out.push_u32_le(1) // rgb_len
+    out.push_u32_le(alpha_off)
+    out.push_u32_le(alpha_len)
+    out.push_bytes(ep_bytes.view_of())
+    out.push_bytes(sel_bytes.view_of())
+    out.push_bytes(tab_bytes.view_of())
+    out.push_bytes(slice_bytes)
+    out.into_vec()
+}
+
+priv fn build_etc1s_ktx2(
+    w: u32,
+    h: u32,
+    has_alpha: bool,
+    img_flags: u32,
+    kvd: [u8],
+    uncomp_len: u64,
+    bp0: u8,
+) -> Vec<u8> {
+    let s1: [u8; 1] = [0u8]
+    let s2: [u8; 2] = [0u8, 0u8]
+    if has_alpha {
+        build_etc1s_ktx2_ex(w, h, true, 0, 15, img_flags, kvd, uncomp_len, bp0, 1, 1, s2, true)
+    } else {
+        build_etc1s_ktx2_ex(w, h, false, 0, 0, img_flags, kvd, uncomp_len, bp0, 0, 0, s1, true)
+    }
+}
+
+test "etc1s RGB/RRR/RGBA decode, DFD/overlap/KVD/VLC/EOF rejections, and single-sym Huffman safety" {
+    let empty_kvd: [u8; 0] = []
+    let rgb = build_etc1s_ktx2(4, 4, false, 0, empty_kvd, 0, 0)
+    let img = decode_rgba8(rgb.view_of(), Limits.default())?
+    assert img.w == 4 && img.h == 4 && img.pixels.len() == 64
+    // expand_c5(16) = 132, inten[0][0] = -8 -> 124 across all 16 pixels
+    for i in 0..16 {
+        assert img.pixels[i * 4] == 124 && img.pixels[i * 4 + 1] == 124 && img.pixels[i * 4 + 2] == 124 && img.pixels[i * 4 + 3] == 255
+    }
+
+    // Monochrome RRR (channelType 3) accepted
+    let s1: [u8; 1] = [0u8]
+    let rrr = build_etc1s_ktx2_ex(4, 4, false, 3, 0, 0, empty_kvd, 0, 0, 0, 0, s1, true)
+    assert decode_etc1s_level(rrr.view_of(), 0, 0, 0, Limits.default())?.pixels[0] == 124
+
+    // Dual-slice RGBA (channelType 0 + 15) writes alpha channel
+    let rgba = build_etc1s_ktx2(4, 4, true, 0, empty_kvd, 0, 0)
+    let aimg = decode_level(rgba.view_of(), 0, 0, 0, Limits.default())?
+    for i in 0..16 {
+        assert aimg.pixels[i * 4] == 124 && aimg.pixels[i * 4 + 3] == 124
+    }
+
+    // Reject RRR+GGG (3 + 4) dual-slice DFD, overlapping slices, and non-zero alpha on RGB
+    let s2: [u8; 2] = [0u8, 0u8]
+    let bad_dfd = build_etc1s_ktx2_ex(4, 4, true, 3, 4, 0, empty_kvd, 0, 0, 1, 1, s2, true)
+    assert (try { decode_rgba8(bad_dfd.view_of(), Limits.default())? }).is_err()
+    let ov_slice = build_etc1s_ktx2_ex(4, 4, true, 0, 15, 0, empty_kvd, 0, 0, 0, 1, s2, true)
+    assert (try { decode_rgba8(ov_slice.view_of(), Limits.default())? }).is_err()
+    let nz_alpha = build_etc1s_ktx2_ex(4, 4, false, 0, 0, 0, empty_kvd, 0, 0, 0, 1, s2, true)
+    assert (try { decode_rgba8(nz_alpha.view_of(), Limits.default())? }).is_err()
+
+    // Reject misaligned SGD offset (dfd_len=44 -> after_kvd=148, 148 % 8 == 4)
+    let bad_align = build_etc1s_ktx2_ex(4, 4, false, 0, 0, 0, empty_kvd, 0, 0, 0, 0, s1, false)
+    assert (try { parse_header(bad_align.view_of(), Limits.default())? }).is_err()
+
+    // Reject P-frame flag (bit 1)
+    let pframe = build_etc1s_ktx2(4, 4, false, 2, empty_kvd, 0, 0)
+    assert (try { decode_rgba8(pframe.view_of(), Limits.default())? }).is_err()
+
+    // Reject KTXanimData KVD entry even AFTER an odd-length padded first entry
+    let kvd_b = std.bytes.Bytes.new()
+    kvd_b.push_u32_le(5) // "a=b\0x" (5 bytes + 3 pad)
+    kvd_b.push_bytes(std.bytes.of_str("a=b").view_of())
+    kvd_b.push_byte(0); kvd_b.push_byte(120)
+    kvd_b.push_byte(0); kvd_b.push_byte(0); kvd_b.push_byte(0)
+    kvd_b.push_u32_le(24) // KTXanimData
+    kvd_b.push_bytes(std.bytes.of_str("KTXanimData").view_of())
+    kvd_b.push_byte(0)
+    for _ in 0..12 { kvd_b.push_byte(0) }
+    let kvd_v = kvd_b.into_vec()
+    let anim = build_etc1s_ktx2(4, 4, false, 0, kvd_v.view_of(), 0, 0)
+    assert (try { decode_rgba8(anim.view_of(), Limits.default())? }).is_err()
+
+    // Reject corrupt truncated KVD framing
+    let bad_kvd: [u8; 4] = [0xFF, 0x00, 0x00, 0x00]
+    let trunc_kvd = build_etc1s_ktx2(4, 4, false, 0, bad_kvd, 0, 0)
+    assert (try { decode_rgba8(trunc_kvd.view_of(), Limits.default())? }).is_err()
+
+    // Reject non-zero uncompressedByteLength for BasisLZ and invalid bytesPlane0
+    let bad_ul = build_etc1s_ktx2(4, 4, false, 0, empty_kvd, 16, 0)
+    assert (try { parse_header(bad_ul.view_of(), Limits.default())? }).is_err()
+    let bad_bp = build_etc1s_ktx2(4, 4, false, 0, empty_kvd, 0, 16)
+    assert (try { decode_rgba8(bad_bp.view_of(), Limits.default())? }).is_err()
+
+    // Reject truncated raw selector codebook (EOF zero-padding must not fabricate entries)
+    let trunc_sel: [u8; 1] = [0x04] // raw=true (bit 2), 0 bytes for codebook entries
+    assert (try { decode_selectors(trunc_sel, 2)? }).is_err()
+
+    // br_vlc with chunk_bits=7 must reject overflow bits at ofs=28 instead of truncating
+    let vlc_ovf: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x7F]
+    let vr = br_new(vlc_ovf)
+    assert (try { br_vlc(mut vr, vlc_ovf, 7)? }).is_err()
+
+    // Single-symbol Huffman table must reject invalid code bit 1 cleanly (no infinite loop)
+    let tbl = huff_build([1u8])?
+    let r = br_new([1u8])
+    let one_byte: [u8; 1] = [1u8]
+    assert (try { br_huff(mut r, one_byte, tbl)? }).is_err()
+
+    // Regression: crafted ep_pred_rep VLC = 0xFFFFFFFF must fail cleanly (no integer_overflow trap)
+    let w_rep = bw_new()
+    write_const_huff_sym(mut w_rep, 256) // ep_pred = 256 (repeat)
+    write_const_huff_sym(mut w_rep, 0)
+    write_const_huff_sym(mut w_rep, 0)
+    write_const_huff_sym(mut w_rep, 0)
+    bw_put(mut w_rep, 1, 13)
+    let tab_rep = decode_tables(bw_finish(move w_rep).view_of())?
+    let sl_w = bw_new()
+    bw_put(mut sl_w, 0, 1) // sym 256
+    for _ in 0..7 { bw_put(mut sl_w, 0x1F, 5) } // 28 bits + cont=1
+    bw_put(mut sl_w, 0x0F, 5) // top 4 bits = 0xF, cont=0 -> rep = 0xFFFFFFFF
+    let sl_rep = bw_finish(move sl_w)
+    let eps: [Etc1sEndpoint; 1] = [Etc1sEndpoint { r: 16, g: 16, b: 16, inten: 0 }]
+    let sels: [[u8; 4]; 1] = [[0u8; 4]]
+    let px = std.bytes.Bytes.zeroed(64).into_vec()
+    assert (try { transcode_etc1s_slice(sl_rep.view_of(), eps, sels, tab_rep, 4, 4, false, false, mut px.view_of_mut())? }).is_err()
+
+    // Regression: trailing non-zero selector RLE run must fail cleanly
+    let sl_rle_w = bw_new()
+    write_const_huff_sym(mut sl_rle_w, 255) // ep_pred = 255
+    write_const_huff_sym(mut sl_rle_w, 0)   // delta_ep = 0
+    write_const_huff_sym(mut sl_rle_w, 2)   // sel_count=1, hist_size=1 -> rle_sym = 2
+    write_const_huff_sym(mut sl_rle_w, 0)   // run_s = 0 -> total_run = 3 (> 1 block)
+    bw_put(mut sl_rle_w, 1, 13)
+    let tab_rle = decode_tables(bw_finish(move sl_rle_w).view_of())?
+    let sl_rle: [u8; 1] = [0u8]
+    assert (try { transcode_etc1s_slice(sl_rle, eps, sels, tab_rle, 4, 4, false, false, mut px.view_of_mut())? }).is_err()
+}
+
+test "header structural regressions: overlaps, typeSize, pixelDepth, max_mips, NONE ul!=bl" {
+    // vkFormat=0, typeSize=4 rejected
+    let bad_ts = build_uastc_ktx2(4, 4, SUPERCOMP_NONE, 16, TRANSFER_SRGB, make_solid_block(0, 0, 0, 255), 16, 0, 1)
+    let v_ts = bad_ts.view_of_mut()
+    std.bytes.store_u32_le_slice(mut v_ts, 16, 4)
+    assert (try { parse_header(bad_ts.view_of(), Limits.default())? }).is_err()
+
+    // NONE with ul != bl rejected
+    let bad_none = build_uastc_ktx2(4, 4, SUPERCOMP_NONE, 16, TRANSFER_SRGB, make_solid_block(0, 0, 0, 255), 32, 0, 1)
+    assert (try { parse_header(bad_none.view_of(), Limits.default())? }).is_err()
+
+    // levelCount > max_mip_levels (4x4 allows max 3 levels, set 4)
+    let bad_lv = build_uastc_ktx2(4, 4, SUPERCOMP_NONE, 16, TRANSFER_SRGB, make_solid_block(0, 0, 0, 255), 16, 0, 1)
+    let v_lv = bad_lv.view_of_mut()
+    std.bytes.store_u32_le_slice(mut v_lv, 40, 4)
+    assert (try { parse_header(bad_lv.view_of(), Limits.default())? }).is_err()
+
+    // pixelDepth != 0 rejected on UASTC decode
+    let bad_pd = build_uastc_ktx2(4, 4, SUPERCOMP_NONE, 16, TRANSFER_SRGB, make_solid_block(0, 0, 0, 255), 16, 0, 1)
+    let v_pd = bad_pd.view_of_mut()
+    std.bytes.store_u32_le_slice(mut v_pd, 28, 2)
+    assert (try { decode_uastc_level(bad_pd.view_of(), 0, 0, 0, Limits.default())? }).is_err()
+
+    // Overlapping DFD and level payload rejected
+    let ov = build_uastc_ktx2(4, 4, SUPERCOMP_NONE, 16, TRANSFER_SRGB, make_solid_block(0, 0, 0, 255), 16, 0, 1)
+    // Set level 0 byteOffset = dfdOffset (104) so it overlaps DFD [104..148)
+    let v_ov = ov.view_of_mut()
+    std.bytes.store_u32_le_slice(mut v_ov, 80, 104)
+    assert (try { parse_header(ov.view_of(), Limits.default())? }).is_err()
+}

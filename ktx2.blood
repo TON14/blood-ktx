@@ -1,7 +1,7 @@
 namespace ktx
 
 // Pure-Blood KTX2 container parser, validator, DFD reader, Zstd level decompressor
-// (via std.compress.zstd), and UASTC -> RGBA8 transcoder (caps: [], zero FFI).
+// (via std.compress.zstd), and UASTC / ETC1S (BasisLZ) -> RGBA8 transcoder (caps: [], zero FFI).
 
 priv const KTX2_MAGIC: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
 priv const KTX2_HEADER_SIZE: u64 = 80
@@ -146,6 +146,9 @@ pub fn parse_header(bytes: [u8], limits: Limits) -> Header fails { Error } {
     if (supercompression_scheme == SUPERCOMP_NONE || supercompression_scheme == SUPERCOMP_ZSTD) && sgd_length != 0 {
         fail Error.new("KTX2 SGD must be empty for supercompression NONE/ZSTD")
     }
+    if supercompression_scheme == SUPERCOMP_BASIS_LZ && sgd_length < 20 {
+        fail Error.new("KTX2 BasisLZ requires supercompression global data (SGD >= 20 bytes)")
+    }
 
     let idx_bytes = actual_levels.to_u64() * KTX2_LEVEL_INDEX_SIZE
     let min_data_off = KTX2_HEADER_SIZE + idx_bytes
@@ -153,19 +156,19 @@ pub fn parse_header(bytes: [u8], limits: Limits) -> Header fails { Error } {
         fail Error.new("KTX2 level index truncated")
     }
     let spans: Vec<Span> = []
-    if dfd_offset.to_u64() < min_data_off || !check_span(bytes.len(), dfd_offset.to_u64(), dfd_length.to_u64()) {
-        fail Error.new("KTX2 DFD out of bounds")
+    if (dfd_offset % 4) != 0 || dfd_offset.to_u64() < min_data_off || !check_span(bytes.len(), dfd_offset.to_u64(), dfd_length.to_u64()) {
+        fail Error.new("KTX2 DFD out of bounds or misaligned")
     }
     spans.push(Span { start: dfd_offset.to_u64(), end: dfd_offset.to_u64() + dfd_length.to_u64() })
     if kvd_length > 0 {
-        if kvd_offset.to_u64() < min_data_off || !check_span(bytes.len(), kvd_offset.to_u64(), kvd_length.to_u64()) {
-            fail Error.new("KTX2 KVD out of bounds")
+        if (kvd_offset % 4) != 0 || kvd_offset.to_u64() < min_data_off || !check_span(bytes.len(), kvd_offset.to_u64(), kvd_length.to_u64()) {
+            fail Error.new("KTX2 KVD out of bounds or misaligned")
         }
         spans.push(Span { start: kvd_offset.to_u64(), end: kvd_offset.to_u64() + kvd_length.to_u64() })
     }
     if sgd_length > 0 {
-        if sgd_offset < min_data_off || !check_span(bytes.len(), sgd_offset, sgd_length) {
-            fail Error.new("KTX2 SGD out of bounds")
+        if (sgd_offset & 7) != 0 || sgd_offset < min_data_off || !check_span(bytes.len(), sgd_offset, sgd_length) {
+            fail Error.new("KTX2 SGD out of bounds or misaligned")
         }
         spans.push(Span { start: sgd_offset, end: sgd_offset + sgd_length })
     }
@@ -187,6 +190,9 @@ pub fn parse_header(bytes: [u8], limits: Limits) -> Header fails { Error } {
         }
         if supercompression_scheme == SUPERCOMP_ZSTD && ul == 0 {
             fail Error.new("KTX2 Zstd uncompressedByteLength must be positive")
+        }
+        if supercompression_scheme == SUPERCOMP_BASIS_LZ && ul != 0 {
+            fail Error.new("KTX2 BasisLZ uncompressedByteLength must be 0")
         }
         spans.push(Span { start: bo, end: bo + bl })
         levels.push(LevelIndex { byte_offset: bo, byte_length: bl, uncompressed_byte_length: ul })
@@ -269,19 +275,18 @@ pub fn extract_level_bytes(bytes: [u8], hdr: Header, level: u32, limits: Limits)
         }
         return out
     }
-    fail Error.new("unsupported KTX2 supercompression scheme (only NONE and ZSTD supported in v0.1.0)")
+    fail Error.new("unsupported KTX2 supercompression scheme (only NONE, BasisLZ, and ZSTD supported)")
 }
 
 /// Decodes one `(level, layer, face)` of a UASTC KTX2 image (supercompression NONE or ZSTD) to RGBA8.
 /// Strictly validates expected level byte size *before* decompressing Zstd to block amplification bombs.
-pub fn decode_uastc_level(bytes: [u8], level: u32, layer: u32, face: u32, limits: Limits) -> Image fails { Error } {
-    let hdr = parse_header(bytes, limits)?
+priv fn decode_uastc_with_header(bytes: [u8], hdr: Header, level: u32, layer: u32, face: u32, limits: Limits) -> Image fails { Error } {
     let dfd = match hdr.dfd {
         .Some(d) => d,
         .None => fail Error.new("KTX2 missing DFD"),
     }
     if hdr.vk_format != 0 || dfd.color_model != COLOR_MODEL_UASTC {
-        fail Error.new("KTX2 image is not UASTC (only UASTC colorModel=166 supported in v0.1.0)")
+        fail Error.new("KTX2 image is not UASTC (colorModel=166)")
     }
     if hdr.dfd_length != 44 || dfd.block_dim_x != 3 || dfd.block_dim_y != 3 || dfd.block_dim_z != 0 || dfd.block_dim_w != 0 {
         fail Error.new("KTX2 UASTC DFD must describe 4x4x1x1 blocks (44 bytes)")
@@ -347,9 +352,25 @@ pub fn decode_uastc_level(bytes: [u8], level: u32, layer: u32, face: u32, limits
         }
         return decode_uastc_image(level_data.view_of()[slice_off..(slice_off + slice_bytes)], w, h)?
     }
-    fail Error.new("unsupported KTX2 supercompression scheme (only NONE and ZSTD supported in v0.1.0)")
+    fail Error.new("unsupported KTX2 supercompression scheme for UASTC (expected NONE or ZSTD)")
+}
+
+/// Decodes one `(level, layer, face)` of a UASTC KTX2 image (supercompression NONE or ZSTD) to RGBA8.
+/// Strictly validates expected level byte size *before* decompressing Zstd to block amplification bombs.
+pub fn decode_uastc_level(bytes: [u8], level: u32, layer: u32, face: u32, limits: Limits) -> Image fails { Error } {
+    let hdr = parse_header(bytes, limits)?
+    decode_uastc_with_header(bytes, hdr, level, layer, face, limits)?
+}
+
+/// Decodes one `(level, layer, face)` of a UASTC or ETC1S (BasisLZ) KTX2 image to straight RGBA8.
+pub fn decode_level(bytes: [u8], level: u32, layer: u32, face: u32, limits: Limits) -> Image fails { Error } {
+    let hdr = parse_header(bytes, limits)?
+    if is_etc1s(hdr) {
+        return decode_etc1s_with_header(bytes, hdr, level, layer, face, limits)?
+    }
+    decode_uastc_with_header(bytes, hdr, level, layer, face, limits)?
 }
 
 pub fn decode_rgba8(bytes: [u8], limits: Limits) -> Image fails { Error } {
-    decode_uastc_level(bytes, 0, 0, 0, limits)?
+    decode_level(bytes, 0, 0, 0, limits)?
 }

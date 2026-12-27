@@ -1,0 +1,838 @@
+namespace ktx
+
+// Pure-Blood BasisLZ / ETC1S KTX2 -> RGBA8 decoder (caps: [], zero FFI).
+// Supports single-slice RGB (dfd=44) and dual-slice RGBA (dfd=60, alpha in green channel).
+
+priv const HUFF_FAST_BITS: u64 = 10
+priv const HUFF_FAST_SIZE: u64 = 1024
+priv const HUFF_MAX_SYMS: u64 = 16384
+priv const HUFF_CL_CODES: u64 = 21
+
+priv const HUFF_SORTED_CL: [u64; 21] = [
+    17, 18, 19, 20, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15, 16,
+]
+
+priv const ETC1_INTEN: [[i32; 4]; 8] = [
+    [ -8,  -2,  2,   8],
+    [-17,  -5,  5,  17],
+    [-29,  -9,  9,  29],
+    [-42, -13, 13,  42],
+    [-60, -18, 18,  60],
+    [-80, -24, 24,  80],
+    [-106, -33, 33, 106],
+    [-183, -47, 47, 183],
+]
+
+@derive(Copy)
+priv struct BitReader {
+    buf: u32
+    bits: u32
+    pos: u64
+    consumed: u64
+    total_bits: u64
+}
+
+priv fn br_new(data: [u8]) -> BitReader {
+    BitReader { buf: 0, bits: 0, pos: 0, consumed: 0, total_bits: data.len() * 8 }
+}
+
+priv fn br_refill(mut r: BitReader, data: [u8]) {
+    while r.bits <= 24 {
+        let b: u32 = if r.pos < data.len() {
+            let v = data[r.pos].to_u32()
+            r.pos = r.pos + 1
+            v
+        } else {
+            0
+        }
+        r.buf = r.buf | (b << r.bits.to_u8())
+        r.bits = r.bits + 8
+    }
+}
+
+priv fn br_get(mut r: BitReader, data: [u8], n: u32) -> u32 fails { Error } {
+    if n == 0 { return 0 }
+    if n > 25 { fail Error.new("ETC1S bit read exceeds 25 bits") }
+    if r.consumed > r.total_bits || n.to_u64() > r.total_bits - r.consumed {
+        fail Error.new("ETC1S unexpected EOF reading bits")
+    }
+    if r.bits < n {
+        br_refill(mut r, data)
+    }
+    let mask = (1u32 << n.to_u8()) - 1
+    let v = r.buf & mask
+    r.buf = r.buf >> n.to_u8()
+    r.bits = r.bits - n
+    r.consumed = r.consumed + n.to_u64()
+    v
+}
+
+priv fn br_vlc(mut r: BitReader, data: [u8], chunk_bits: u32) -> u32 fails { Error } {
+    if chunk_bits == 0 || chunk_bits >= 32 {
+        fail Error.new("ETC1S invalid VLC chunk width")
+    }
+    let val: u32 = 0
+    let ofs: u32 = 0
+    let mask = (1u32 << chunk_bits.to_u8()) - 1
+    let cont = 1u32 << chunk_bits.to_u8()
+    while ofs < 32 {
+        let s = br_get(mut r, data, chunk_bits + 1)?
+        let chunk = s & mask
+        if ofs + chunk_bits > 32 && (chunk >> (32 - ofs).to_u8()) != 0 {
+            fail Error.new("ETC1S VLC exceeds 32 bits")
+        }
+        val = val | (chunk << ofs.to_u8())
+        if (s & cont) == 0 { return val }
+        ofs = ofs + chunk_bits
+    }
+    fail Error.new("ETC1S VLC exceeds 32 bits")
+}
+
+priv struct HuffTable {
+    lookup: Vec<i32>
+    tree: Vec<i32>
+    valid: bool
+}
+
+priv fn huff_empty() -> HuffTable {
+    HuffTable { lookup: [], tree: [], valid: false }
+}
+
+priv fn huff_build(code_sizes: [u8]) -> HuffTable fails { Error } {
+    let total_syms = code_sizes.len()
+    if total_syms == 0 { return huff_empty() }
+    if total_syms > HUFF_MAX_SYMS {
+        fail Error.new("ETC1S Huffman symbol count exceeds 16384")
+    }
+    let counts: [u32; 32] = [0u32; 32]
+    for i in 0..total_syms {
+        let cs = code_sizes[i].to_u64()
+        if cs > 16 { fail Error.new("ETC1S Huffman code size > 16 unsupported") }
+        counts[cs] = counts[cs] + 1
+    }
+    let next_code: [u32; 32] = [0u32; 32]
+    let total: u64 = 0
+    let used_syms: u32 = 0
+    for i in 1..31 {
+        used_syms = used_syms + counts[i]
+        total = (total + counts[i].to_u64()) << 1
+        if total > (1u64 << 31) {
+            fail Error.new("ETC1S Huffman code table oversubscribed")
+        }
+        next_code[i + 1] = total.to_u32()
+    }
+    if total != (1u64 << 31) && used_syms != 1 {
+        fail Error.new("ETC1S Huffman code table incomplete")
+    }
+
+    let lookup = Vec.filled<i32>(HUFF_FAST_SIZE, 0)
+    let tree: Vec<i32> = []
+    for sym in 0..total_syms {
+        let cs = code_sizes[sym].to_u32()
+        if cs == 0 { continue }
+        if cs > 16 { fail Error.new("ETC1S Huffman code size > 16 unsupported") }
+        let cur = next_code[cs.to_u64()]
+        next_code[cs.to_u64()] = cur + 1
+        // Bit-reverse lowest `cs` bits so MSB sits at bit 0 (LSB-first stream)
+        let rev: u32 = 0
+        let tmp = cur
+        for _ in 0..cs {
+            rev = (rev << 1) | (tmp & 1)
+            tmp = tmp >> 1
+        }
+        if cs <= 10 {
+            let entry = ((cs << 16) | sym.to_u32()).to_i32()
+            let step = 1u64 << cs.to_u8()
+            let slot = rev.to_u64()
+            while slot < HUFF_FAST_SIZE {
+                if lookup[slot] != 0 {
+                    fail Error.new("ETC1S Huffman duplicate fast lookup entry")
+                }
+                lookup[slot] = entry
+                slot = slot + step
+            }
+        } else {
+            let fast_idx = rev.to_u64() & (HUFF_FAST_SIZE - 1)
+            let node = lookup[fast_idx]
+            if node == 0 {
+                let tidx = tree.len().to_i32()
+                tree.push(0)
+                tree.push(0)
+                node = -tidx - 1
+                lookup[fast_idx] = node
+            } else if node > 0 {
+                fail Error.new("ETC1S Huffman prefix collision")
+            }
+            let cur_bit = 10u32
+            while cur_bit < cs {
+                let bit = ((rev >> cur_bit.to_u8()) & 1).to_u64()
+                let ti = (-node - 1).to_u64() + bit
+                if ti >= tree.len() { fail Error.new("ETC1S Huffman tree index OOB") }
+                if cur_bit == cs - 1 {
+                    if tree[ti] != 0 { fail Error.new("ETC1S Huffman duplicate leaf") }
+                    tree[ti] = sym.to_i32() + 1
+                } else {
+                    let child = tree[ti]
+                    if child == 0 {
+                        let tidx = tree.len().to_i32()
+                        tree.push(0)
+                        tree.push(0)
+                        node = -tidx - 1
+                        tree[ti] = node
+                    } else if child < 0 {
+                        node = child
+                    } else {
+                        fail Error.new("ETC1S Huffman inner prefix collision")
+                    }
+                }
+                cur_bit = cur_bit + 1
+            }
+        }
+    }
+    HuffTable { lookup, tree, valid: true }
+}
+
+priv fn br_huff(mut r: BitReader, data: [u8], tbl: HuffTable) -> u32 fails { Error } {
+    if !tbl.valid { fail Error.new("ETC1S decode from invalid Huffman table") }
+    if r.bits < 16 {
+        br_refill(mut r, data)
+    }
+    let sym = tbl.lookup[(r.buf & (HUFF_FAST_SIZE - 1).to_u32()).to_u64()]
+    if sym > 0 {
+        let len = (sym >> 16).to_u32()
+        if r.consumed > r.total_bits || len.to_u64() > r.total_bits - r.consumed {
+            fail Error.new("ETC1S Huffman unexpected EOF")
+        }
+        r.buf = r.buf >> len.to_u8()
+        r.bits = r.bits - len
+        r.consumed = r.consumed + len.to_u64()
+        return (sym & 0xFFFF).to_u32()
+    }
+    if sym == 0 {
+        fail Error.new("ETC1S Huffman invalid zero code entry")
+    }
+    let code_len: u32 = 10
+    while sym < 0 {
+        if code_len >= 17 { fail Error.new("ETC1S Huffman code exceeds max length") }
+        let bit = ((r.buf >> code_len.to_u8()) & 1).to_u64()
+        code_len = code_len + 1
+        let ti = (-sym - 1).to_u64() + bit
+        if ti >= tbl.tree.len() { fail Error.new("ETC1S Huffman tree OOB during decode") }
+        sym = tbl.tree[ti]
+    }
+    if sym == 0 {
+        fail Error.new("ETC1S Huffman empty tree leaf")
+    }
+    if r.consumed > r.total_bits || code_len.to_u64() > r.total_bits - r.consumed {
+        fail Error.new("ETC1S Huffman unexpected EOF")
+    }
+    r.buf = r.buf >> code_len.to_u8()
+    r.bits = r.bits - code_len
+    r.consumed = r.consumed + code_len.to_u64()
+    (sym - 1).to_u32()
+}
+
+priv fn read_huff_table(mut r: BitReader, data: [u8]) -> HuffTable fails { Error } {
+    let total_used_syms = br_get(mut r, data, 14)?.to_u64()
+    if total_used_syms == 0 { return huff_empty() }
+    if total_used_syms > HUFF_MAX_SYMS {
+        fail Error.new("ETC1S Huffman total_used_syms out of bounds")
+    }
+    let num_cl = br_get(mut r, data, 5)?.to_u64()
+    if num_cl == 0 || num_cl > HUFF_CL_CODES {
+        fail Error.new("ETC1S Huffman num_codelength_codes invalid")
+    }
+    let cl_sizes: [u8; 21] = [0u8; 21]
+    for i in 0..num_cl {
+        cl_sizes[HUFF_SORTED_CL[i]] = br_get(mut r, data, 3)?.to_u8()
+    }
+    let cl_tbl = huff_build(cl_sizes)?
+    if !cl_tbl.valid { fail Error.new("ETC1S Huffman codelength table invalid") }
+    let code_sizes = Vec.filled<u8>(total_used_syms, 0)
+    let cur: u64 = 0
+    while cur < total_used_syms {
+        let c = br_huff(mut r, data, cl_tbl)?
+        if c <= 16 {
+            code_sizes[cur] = c.to_u8()
+            cur = cur + 1
+        } else if c == 17 {
+            let run = (br_get(mut r, data, 3)? + 3).to_u64()
+            if run > total_used_syms - cur { fail Error.new("ETC1S Huffman zero run overflow") }
+            cur = cur + run
+        } else if c == 18 {
+            let run = (br_get(mut r, data, 7)? + 11).to_u64()
+            if run > total_used_syms - cur { fail Error.new("ETC1S Huffman big zero run overflow") }
+            cur = cur + run
+        } else if c == 19 || c == 20 {
+            if cur == 0 { fail Error.new("ETC1S Huffman repeat with no previous code") }
+            let run = if c == 19 {
+                (br_get(mut r, data, 2)? + 3).to_u64()
+            } else {
+                (br_get(mut r, data, 7)? + 7).to_u64()
+            }
+            let prev = code_sizes[cur - 1]
+            if prev == 0 || run > total_used_syms - cur {
+                fail Error.new("ETC1S Huffman invalid repeat code")
+            }
+            for _ in 0..run {
+                code_sizes[cur] = prev
+                cur = cur + 1
+            }
+        } else {
+            fail Error.new("ETC1S Huffman invalid codelength symbol")
+        }
+    }
+    huff_build(code_sizes.view_of())?
+}
+
+@derive(Copy)
+priv struct Etc1sEndpoint {
+    r: u8
+    g: u8
+    b: u8
+    inten: u8
+}
+
+priv struct Etc1sTables {
+    endpoint_pred_model: HuffTable
+    delta_endpoint_model: HuffTable
+    selector_model: HuffTable
+    selector_hist_rle_model: HuffTable
+    selector_hist_size: u64
+}
+
+@derive(Copy)
+priv struct BlockPred {
+    endpoint_index: u32
+    pred_bits: u8
+}
+
+@derive(Copy)
+priv struct Etc1sImageDesc {
+    image_flags: u32
+    rgb_off: u64
+    rgb_len: u64
+    alpha_off: u64
+    alpha_len: u64
+}
+
+priv fn decode_endpoints(data: [u8], count: u64) -> Vec<Etc1sEndpoint> fails { Error } {
+    let r = br_new(data)
+    let m0 = read_huff_table(mut r, data)?
+    let m1 = read_huff_table(mut r, data)?
+    let m2 = read_huff_table(mut r, data)?
+    let mi = read_huff_table(mut r, data)?
+    if !m0.valid || !m1.valid || !m2.valid || !mi.valid {
+        fail Error.new("ETC1S endpoint codebook Huffman table invalid")
+    }
+    let grayscale = br_get(mut r, data, 1)? != 0
+    let prev_c: [u32; 3] = [16u32, 16u32, 16u32]
+    let prev_i: u32 = 0
+    let out: Vec<Etc1sEndpoint> = Vec.with_capacity<Etc1sEndpoint>(count)
+    for _ in 0..count {
+        let di = br_huff(mut r, data, mi)?
+        if di >= 8 { fail Error.new("ETC1S endpoint intensity delta out of range") }
+        let inten = (di + prev_i) & 7
+        prev_i = inten
+        let comps: u64 = if grayscale { 1 } else { 3 }
+        for c in 0..comps {
+            let p = prev_c[c]
+            let d = if p <= 9 {
+                br_huff(mut r, data, m0)?
+            } else if p <= 21 {
+                br_huff(mut r, data, m1)?
+            } else {
+                br_huff(mut r, data, m2)?
+            }
+            if d >= 32 { fail Error.new("ETC1S endpoint color delta out of range") }
+            let v = (p + d) & 31
+            prev_c[c] = v
+        }
+        if grayscale {
+            prev_c[1] = prev_c[0]
+            prev_c[2] = prev_c[0]
+        }
+        out.push(Etc1sEndpoint {
+            r: prev_c[0].to_u8(),
+            g: prev_c[1].to_u8(),
+            b: prev_c[2].to_u8(),
+            inten: inten.to_u8(),
+        })
+    }
+    out
+}
+
+priv fn decode_selectors(data: [u8], count: u64) -> Vec<[u8; 4]> fails { Error } {
+    let r = br_new(data)
+    if br_get(mut r, data, 1)? != 0 {
+        fail Error.new("ETC1S global selector codebook unsupported")
+    }
+    if br_get(mut r, data, 1)? != 0 {
+        fail Error.new("ETC1S hybrid selector codebook unsupported")
+    }
+    let is_raw = br_get(mut r, data, 1)? != 0
+    let out: Vec<[u8; 4]> = Vec.with_capacity<[u8; 4]>(count)
+    if is_raw {
+        for _ in 0..count {
+            out.push([
+                br_get(mut r, data, 8)?.to_u8(),
+                br_get(mut r, data, 8)?.to_u8(),
+                br_get(mut r, data, 8)?.to_u8(),
+                br_get(mut r, data, 8)?.to_u8(),
+            ])
+        }
+        return out
+    }
+    let model = read_huff_table(mut r, data)?
+    if count > 1 && !model.valid {
+        fail Error.new("ETC1S delta selector codebook Huffman table invalid")
+    }
+    let prev: [u8; 4] = [0u8; 4]
+    for i in 0..count {
+        if i == 0 {
+            for j in 0..4 {
+                let b = br_get(mut r, data, 8)?.to_u8()
+                prev[j] = b
+            }
+        } else {
+            for j in 0..4 {
+                let d = br_huff(mut r, data, model)?
+                if d >= 256 { fail Error.new("ETC1S selector delta symbol out of range") }
+                prev[j] = d.to_u8() ^ prev[j]
+            }
+        }
+        out.push(prev)
+    }
+    out
+}
+
+priv fn decode_tables(data: [u8]) -> Etc1sTables fails { Error } {
+    let r = br_new(data)
+    let ep_pred = read_huff_table(mut r, data)?
+    let delta_ep = read_huff_table(mut r, data)?
+    let sel = read_huff_table(mut r, data)?
+    let sel_rle = read_huff_table(mut r, data)?
+    let hist_sz = br_get(mut r, data, 13)?.to_u64()
+    if !ep_pred.valid || !delta_ep.valid || !sel.valid || !sel_rle.valid || hist_sz == 0 {
+        fail Error.new("ETC1S slice Huffman tables or history size invalid")
+    }
+    Etc1sTables {
+        endpoint_pred_model: move ep_pred,
+        delta_endpoint_model: move delta_ep,
+        selector_model: move sel,
+        selector_hist_rle_model: move sel_rle,
+        selector_hist_size: hist_sz,
+    }
+}
+
+priv fn clamp_u8(v: i32) -> u8 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+}
+
+priv fn expand_c5(c: u8) -> i32 {
+    let x = c.to_i32()
+    (x << 3) | (x >> 2)
+}
+
+priv fn transcode_etc1s_slice(
+    slice: [u8],
+    endpoints: [Etc1sEndpoint],
+    selectors: [[u8; 4]],
+    tables: Etc1sTables,
+    w: u32,
+    h: u32,
+    has_alpha: bool,
+    is_alpha_slice: bool,
+    mut out_rgba: [u8],
+) fails { Error } {
+    let bx_count = ((w.to_u64() + 3) / 4)
+    let by_count = ((h.to_u64() + 3) / 4)
+    let total_blocks = match checked_mul(bx_count, by_count) {
+        .Some(n) => n,
+        .None => fail Error.new("ETC1S block count overflow"),
+    }
+    let ep_count = endpoints.len().to_u32()
+    let sel_count = selectors.len().to_u32()
+    let hist_size = tables.selector_hist_size
+    let rle_sym = sel_count.to_u64() + hist_size
+
+    // approx_move_to_front state (exact BasisU semantics)
+    let hist = Vec.filled<u32>(hist_size, 0)
+    let half = hist_size / 2
+    let rover = half
+
+    let row0 = Vec.filled<BlockPred>(bx_count, BlockPred { endpoint_index: 0, pred_bits: 0 })
+    let row1 = Vec.filled<BlockPred>(bx_count, BlockPred { endpoint_index: 0, pred_bits: 0 })
+
+    let r = br_new(slice)
+    let cur_sel_rle: u64 = 0
+    let cur_pred_bits: u32 = 0
+    let prev_ep_pred_sym: u32 = 0
+    let ep_pred_rep: u32 = 0
+    let prev_ep_idx: u32 = 0
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+
+    for by in 0..by_count {
+        let cur_is_odd = (by & 1) == 1
+        for bx in 0..bx_count {
+            let remaining_blocks = total_blocks - (by * bx_count + bx)
+            if (bx & 1) == 0 {
+                if !cur_is_odd {
+                    if ep_pred_rep > 0 {
+                        ep_pred_rep = ep_pred_rep - 1
+                        cur_pred_bits = prev_ep_pred_sym
+                    } else {
+                        let sym = br_huff(mut r, slice, tables.endpoint_pred_model)?
+                        if sym == 256 {
+                            let rep = br_vlc(mut r, slice, 4)?.to_u64()
+                            if rep + 3 > total_blocks {
+                                fail Error.new("ETC1S endpoint prediction RLE run exceeds block count")
+                            }
+                            ep_pred_rep = (rep + 3 - 1).to_u32()
+                            cur_pred_bits = prev_ep_pred_sym
+                        } else if sym > 256 {
+                            fail Error.new("ETC1S endpoint prediction symbol > 256")
+                        } else {
+                            cur_pred_bits = sym
+                            prev_ep_pred_sym = sym
+                        }
+                    }
+                    row1[bx].pred_bits = (cur_pred_bits >> 4).to_u8()
+                } else {
+                    cur_pred_bits = row1[bx].pred_bits.to_u32()
+                }
+            }
+            let pred = cur_pred_bits & 3
+            cur_pred_bits = cur_pred_bits >> 2
+
+            let ep_idx: u32 = 0
+            if pred == 0 {
+                if bx == 0 { fail Error.new("ETC1S left endpoint predictor at bx=0") }
+                ep_idx = prev_ep_idx
+            } else if pred == 1 {
+                if by == 0 { fail Error.new("ETC1S upper endpoint predictor at by=0") }
+                ep_idx = if cur_is_odd { row0[bx].endpoint_index } else { row1[bx].endpoint_index }
+            } else if pred == 2 {
+                if bx == 0 || by == 0 { fail Error.new("ETC1S upper-left endpoint predictor at border") }
+                ep_idx = if cur_is_odd { row0[bx - 1].endpoint_index } else { row1[bx - 1].endpoint_index }
+            } else {
+                let d_sym = br_huff(mut r, slice, tables.delta_endpoint_model)?
+                if d_sym >= ep_count { fail Error.new("ETC1S endpoint delta >= endpoint count") }
+                let sum = d_sym.to_u64() + prev_ep_idx.to_u64()
+                ep_idx = if sum >= ep_count.to_u64() {
+                    (sum - ep_count.to_u64()).to_u32()
+                } else {
+                    sum.to_u32()
+                }
+            }
+            if ep_idx >= ep_count { fail Error.new("ETC1S endpoint index OOB") }
+            if cur_is_odd {
+                row1[bx].endpoint_index = ep_idx
+            } else {
+                row0[bx].endpoint_index = ep_idx
+            }
+            prev_ep_idx = ep_idx
+
+            let sel_sym: u64 = 0
+            if cur_sel_rle > 0 {
+                cur_sel_rle = cur_sel_rle - 1
+                sel_sym = sel_count.to_u64()
+            } else {
+                let s = br_huff(mut r, slice, tables.selector_model)?.to_u64()
+                if s == rle_sym {
+                    let run_s = br_huff(mut r, slice, tables.selector_hist_rle_model)?
+                    if run_s > 63 { fail Error.new("ETC1S selector RLE symbol > 63") }
+                    let run_val = if run_s == 63 { br_vlc(mut r, slice, 7)? } else { run_s }
+                    let total_run = run_val.to_u64() + 3
+                    if total_run > remaining_blocks {
+                        fail Error.new("ETC1S selector RLE run exceeds remaining block count")
+                    }
+                    cur_sel_rle = total_run - 1
+                    sel_sym = sel_count.to_u64()
+                } else {
+                    sel_sym = s
+                }
+            }
+
+            let sel_idx: u32 = 0
+            if sel_sym >= sel_count.to_u64() {
+                let hi = sel_sym - sel_count.to_u64()
+                if hi >= hist_size { fail Error.new("ETC1S selector history index OOB") }
+                sel_idx = hist[hi]
+                if hi != 0 {
+                    let swap_i = hi / 2
+                    let tmp = hist[swap_i]
+                    hist[swap_i] = hist[hi]
+                    hist[hi] = tmp
+                }
+            } else {
+                sel_idx = sel_sym.to_u32()
+                if hist_size > 0 {
+                    hist[rover] = sel_idx
+                    rover = rover + 1
+                    if rover == hist_size { rover = half }
+                }
+            }
+            if sel_idx >= sel_count { fail Error.new("ETC1S selector index OOB") }
+
+            // Decode 4x4 block directly into output RGBA8 buffer
+            let ep = endpoints[ep_idx.to_u64()]
+            let sel_rows = selectors[sel_idx.to_u64()]
+            let inten = ETC1_INTEN[ep.inten.to_u64()]
+            let max_y = std.num.min<u64>(4, h64 - by * 4)
+            let max_x = std.num.min<u64>(4, w64 - bx * 4)
+            if is_alpha_slice {
+                let bg = expand_c5(ep.g)
+                let apal: [u8; 4] = [
+                    clamp_u8(bg + inten[0]),
+                    clamp_u8(bg + inten[1]),
+                    clamp_u8(bg + inten[2]),
+                    clamp_u8(bg + inten[3]),
+                ]
+                for ty in 0..max_y {
+                    let sr = sel_rows[ty]
+                    let dst_row = ((by * 4 + ty) * w64 + bx * 4) * 4
+                    for tx in 0..max_x {
+                        let s = ((sr >> (tx * 2).to_u8()) & 3).to_u64()
+                        out_rgba[dst_row + tx * 4 + 3] = apal[s]
+                    }
+                }
+            } else {
+                let br = expand_c5(ep.r)
+                let bg = expand_c5(ep.g)
+                let bb = expand_c5(ep.b)
+                let rpal: [u8; 4] = [clamp_u8(br + inten[0]), clamp_u8(br + inten[1]), clamp_u8(br + inten[2]), clamp_u8(br + inten[3])]
+                let gpal: [u8; 4] = [clamp_u8(bg + inten[0]), clamp_u8(bg + inten[1]), clamp_u8(bg + inten[2]), clamp_u8(bg + inten[3])]
+                let bpal: [u8; 4] = [clamp_u8(bb + inten[0]), clamp_u8(bb + inten[1]), clamp_u8(bb + inten[2]), clamp_u8(bb + inten[3])]
+                for ty in 0..max_y {
+                    let sr = sel_rows[ty]
+                    let dst_row = ((by * 4 + ty) * w64 + bx * 4) * 4
+                    for tx in 0..max_x {
+                        let s = ((sr >> (tx * 2).to_u8()) & 3).to_u64()
+                        let p = dst_row + tx * 4
+                        out_rgba[p] = rpal[s]
+                        out_rgba[p + 1] = gpal[s]
+                        out_rgba[p + 2] = bpal[s]
+                        if !has_alpha {
+                            out_rgba[p + 3] = 255
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ep_pred_rep != 0 {
+        fail Error.new("ETC1S trailing endpoint_pred_repeat_count non-zero")
+    }
+    if cur_sel_rle != 0 {
+        fail Error.new("ETC1S trailing selector RLE run non-zero")
+    }
+}
+
+priv fn kvd_check_no_anim_data(bytes: [u8], off: u64, len: u64) fails { Error } {
+    if len == 0 { return }
+    if !check_span(bytes.len(), off, len) {
+        fail Error.new("KTX2 KVD out of bounds")
+    }
+    let pos = off
+    let end = off + len
+    while pos < end {
+        if end - pos < 4 {
+            fail Error.new("KTX2 KVD entry truncated")
+        }
+        let kv_len = ld_u32(bytes, pos).to_u64()
+        pos = pos + 4
+        if kv_len > end - pos {
+            fail Error.new("KTX2 KVD entry length exceeds section")
+        }
+        let kv = bytes[pos..(pos + kv_len)]
+        if kv.len() >= 12 {
+            let key = "KTXanimData"
+            let match_ok = for k in 0..11 {
+                if kv[k] != key.byte(k) { break false }
+            } else {
+                true
+            }
+            if match_ok && kv[11] == 0 {
+                fail Error.new("KTX2 ETC1S video P-frame sequences (KTXanimData) are not supported")
+            }
+        }
+        let pad = (4 - (kv_len & 3)) & 3
+        if pad > end - (pos + kv_len) {
+            fail Error.new("KTX2 KVD entry padding exceeds section")
+        }
+        pos = pos + kv_len + pad
+    }
+}
+
+priv fn validate_etc1s_dfd_samples(bytes: [u8], dfd_off: u64, dfd_len: u64) fails { Error } {
+    let s0_off = dfd_off + 28
+    let s0_bit_off = ld_u16(bytes, s0_off)
+    let s0_bit_len = bytes[s0_off + 2]
+    let s0_ch = bytes[s0_off + 3]
+    if dfd_len == 44 {
+        // BasisU single-slice ETC1S uses channelType 0 (RGB) or 3 (RRR monochrome)
+        if s0_bit_off != 0 || s0_bit_len != 63 || (s0_ch != 0 && s0_ch != 3) {
+            fail Error.new("KTX2 ETC1S 44-byte DFD sample must be RGB (0) or RRR (3) at bits 0..63")
+        }
+    } else if dfd_len == 60 {
+        let s1_off = dfd_off + 44
+        let s1_bit_off = ld_u16(bytes, s1_off)
+        let s1_bit_len = bytes[s1_off + 2]
+        let s1_ch = bytes[s1_off + 3]
+        if s0_bit_off != 0 || s0_bit_len != 63 || s0_ch != 0 ||
+           s1_bit_off != 64 || s1_bit_len != 63 || s1_ch != 15 {
+            fail Error.new("KTX2 ETC1S 60-byte DFD samples must be RGB (0) + AAA (15)")
+        }
+    } else {
+        fail Error.new("KTX2 ETC1S dfdByteLength must be 44 (RGB) or 60 (RGBA)")
+    }
+}
+
+priv fn decode_etc1s_with_header(bytes: [u8], hdr: Header, level: u32, layer: u32, face: u32, limits: Limits) -> Image fails { Error } {
+    let dfd = match hdr.dfd {
+        .Some(d) => d,
+        .None => fail Error.new("KTX2 missing DFD"),
+    }
+    if hdr.vk_format != 0 || dfd.color_model != COLOR_MODEL_ETC1S {
+        fail Error.new("KTX2 image is not ETC1S (colorModel=163)")
+    }
+    if hdr.supercompression_scheme != SUPERCOMP_BASIS_LZ {
+        fail Error.new("KTX2 ETC1S requires supercompressionScheme=1 (BasisLZ)")
+    }
+    if hdr.dfd_length != 44 && hdr.dfd_length != 60 {
+        fail Error.new("KTX2 ETC1S dfdByteLength must be 44 (RGB) or 60 (RGBA)")
+    }
+    validate_etc1s_dfd_samples(bytes, hdr.dfd_offset.to_u64(), hdr.dfd_length.to_u64())?
+    if dfd.block_dim_x != 3 || dfd.block_dim_y != 3 || dfd.block_dim_z != 0 || dfd.block_dim_w != 0 {
+        fail Error.new("KTX2 ETC1S DFD must describe 4x4x1x1 blocks")
+    }
+    if dfd.bytes_plane0 != 0 && dfd.bytes_plane0 != 8 {
+        fail Error.new("KTX2 ETC1S DFD bytesPlane0 must be 0 or 8")
+    }
+    if dfd.transfer_function != TRANSFER_LINEAR && dfd.transfer_function != TRANSFER_SRGB {
+        fail Error.new("KTX2 unsupported transferFunction")
+    }
+    if hdr.level_count == 0 {
+        fail Error.new("KTX2 ETC1S requires explicit levelCount >= 1")
+    }
+    if hdr.pixel_height == 0 || hdr.pixel_depth != 0 {
+        fail Error.new("KTX2 ETC1S requires 2D or cubemap image")
+    }
+    let actual_layers = std.num.max<u32>(1, hdr.layer_count)
+    if level >= hdr.level_count || level.to_u64() >= hdr.levels.len() || layer >= actual_layers || face >= hdr.face_count {
+        fail Error.new("KTX2 level/layer/face out of range")
+    }
+    if hdr.sgd_length < 20 || !check_span(bytes.len(), hdr.sgd_offset, hdr.sgd_length) {
+        fail Error.new("KTX2 ETC1S SGD header missing or truncated")
+    }
+    let sgd = bytes[hdr.sgd_offset..(hdr.sgd_offset + hdr.sgd_length)]
+    let ep_count = ld_u16(sgd, 0).to_u64()
+    let sel_count = ld_u16(sgd, 2).to_u64()
+    let ep_len = ld_u32(sgd, 4).to_u64()
+    let sel_len = ld_u32(sgd, 8).to_u64()
+    let tab_len = ld_u32(sgd, 12).to_u64()
+    let ext_len = ld_u32(sgd, 16).to_u64()
+    if ep_count == 0 || sel_count == 0 || ep_len == 0 || sel_len == 0 || tab_len == 0 {
+        fail Error.new("KTX2 ETC1S SGD contains zero codebook or table size")
+    }
+    let image_count = match checked_mul(actual_layers.to_u64(), hdr.face_count.to_u64()) {
+        .Some(lf) => match checked_mul(lf, hdr.level_count.to_u64()) {
+            .Some(ic) => ic,
+            .None => fail Error.new("KTX2 ETC1S image count overflow"),
+        },
+        .None => fail Error.new("KTX2 ETC1S image count overflow"),
+    }
+    let desc_bytes = match checked_mul(image_count, 20) {
+        .Some(db) => db,
+        .None => fail Error.new("KTX2 ETC1S desc table overflow"),
+    }
+    let min_sgd = 20 + desc_bytes
+    if min_sgd > sgd.len() {
+        fail Error.new("KTX2 ETC1S image descriptor table truncated")
+    }
+    let payload_sum = ep_len + sel_len + tab_len + ext_len
+    if payload_sum > sgd.len() - min_sgd {
+        fail Error.new("KTX2 ETC1S SGD payload lengths exceed sgdByteLength")
+    }
+
+    let img_idx = level.to_u64() * actual_layers.to_u64() * hdr.face_count.to_u64() +
+                  layer.to_u64() * hdr.face_count.to_u64() + face.to_u64()
+    let d_off = 20 + img_idx * 20
+    let desc = Etc1sImageDesc {
+        image_flags: ld_u32(sgd, d_off),
+        rgb_off: ld_u32(sgd, d_off + 4).to_u64(),
+        rgb_len: ld_u32(sgd, d_off + 8).to_u64(),
+        alpha_off: ld_u32(sgd, d_off + 12).to_u64(),
+        alpha_len: ld_u32(sgd, d_off + 16).to_u64(),
+    }
+    let is_pframe = (desc.image_flags & 2) != 0
+    if is_pframe {
+        fail Error.new("KTX2 ETC1S video P-frame sequences are not supported")
+    }
+    kvd_check_no_anim_data(bytes, hdr.kvd_offset.to_u64(), hdr.kvd_length.to_u64())?
+    let has_alpha = hdr.dfd_length == 60
+    if desc.rgb_len == 0 || (has_alpha && desc.alpha_len == 0) {
+        fail Error.new("KTX2 ETC1S slice length is zero")
+    }
+    if !has_alpha && (desc.alpha_off != 0 || desc.alpha_len != 0) {
+        fail Error.new("KTX2 ETC1S RGB-only image must have alphaSliceByteOffset/Length == 0")
+    }
+    if has_alpha && !(desc.rgb_off + desc.rgb_len <= desc.alpha_off || desc.alpha_off + desc.alpha_len <= desc.rgb_off) {
+        fail Error.new("KTX2 ETC1S RGB and alpha slices overlap")
+    }
+
+    let li = hdr.levels[level.to_u64()]
+    if !check_span(bytes.len(), li.byte_offset, li.byte_length) {
+        fail Error.new("KTX2 ETC1S level payload out of bounds")
+    }
+    let level_data = bytes[li.byte_offset..(li.byte_offset + li.byte_length)]
+    if !check_span(level_data.len(), desc.rgb_off, desc.rgb_len) {
+        fail Error.new("KTX2 ETC1S RGB slice out of bounds")
+    }
+    if has_alpha && !check_span(level_data.len(), desc.alpha_off, desc.alpha_len) {
+        fail Error.new("KTX2 ETC1S alpha slice out of bounds")
+    }
+
+    let (w, h) = level_dimensions(hdr, level)
+    let pix_bytes = match checked_mul(w.to_u64(), h.to_u64()) {
+        .Some(np) => match checked_mul(np, 4) {
+            .Some(b) => b,
+            .None => fail Error.new("KTX2 ETC1S output buffer overflow"),
+        },
+        .None => fail Error.new("KTX2 ETC1S output buffer overflow"),
+    }
+    if pix_bytes > limits.max_uncompressed_bytes {
+        fail Error.new("KTX2 ETC1S output RGBA exceeds limit")
+    }
+
+    let ep_data = sgd[min_sgd..(min_sgd + ep_len)]
+    let sel_off = min_sgd + ep_len
+    let sel_data = sgd[sel_off..(sel_off + sel_len)]
+    let tab_off = sel_off + sel_len
+    let tab_data = sgd[tab_off..(tab_off + tab_len)]
+
+    let endpoints = decode_endpoints(ep_data, ep_count)?
+    let selectors = decode_selectors(sel_data, sel_count)?
+    let tables = decode_tables(tab_data)?
+
+    let out = std.bytes.Bytes.zeroed(pix_bytes).into_vec()
+    if has_alpha {
+        transcode_etc1s_slice(
+            level_data[desc.alpha_off..(desc.alpha_off + desc.alpha_len)],
+            endpoints.view_of(), selectors.view_of(), tables, w, h, true, true, mut out.view_of_mut(),
+        )?
+    }
+    transcode_etc1s_slice(
+        level_data[desc.rgb_off..(desc.rgb_off + desc.rgb_len)],
+        endpoints.view_of(), selectors.view_of(), tables, w, h, has_alpha, false, mut out.view_of_mut(),
+    )?
+    Image { w, h, pixels: out }
+}
+
+/// Decodes one `(level, layer, face)` of a BasisLZ / ETC1S KTX2 image to straight RGBA8.
+pub fn decode_etc1s_level(bytes: [u8], level: u32, layer: u32, face: u32, limits: Limits) -> Image fails { Error } {
+    let hdr = parse_header(bytes, limits)?
+    decode_etc1s_with_header(bytes, hdr, level, layer, face, limits)?
+}
