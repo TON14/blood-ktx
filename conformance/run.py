@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -109,6 +110,14 @@ def copy_ktx_sources(repo_root: pathlib.Path, dst: pathlib.Path) -> None:
         return ignored
 
     shutil.copytree(repo_root, dst, ignore=ignore)
+    pkg_manifest = dst / "package.blood"
+    if pkg_manifest.is_file():
+        # `toolchain` is root-only in Blood manifests; strip it when staging as a workspace member.
+        text = pkg_manifest.read_text(encoding="utf-8")
+        pkg_manifest.write_text(
+            re.sub(r'(?m)^[ \t]*toolchain[ \t]*:[ \t]*"[^"]*"[ \t]*,?[ \t]*\r?\n?', "", text),
+            encoding="utf-8",
+        )
 
 
 def compile_cpp_oracle(

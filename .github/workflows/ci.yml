@@ -91,9 +91,15 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
-          blood pkg fetch
+          blood pkg fetch --frozen
           blood check
           blood lint
+          # Explicit bench_* roots keep dead-code checks strict on both library and benchmark helpers.
+          blood lint --dead \
+            --entry ktx.bench_uastc_none_256 \
+            --entry ktx.bench_uastc_zstd_256 \
+            --entry ktx.bench_etc1s_rgb_256 \
+            --entry ktx.bench_etc1s_rgba_256
           blood test
           blood test --release
           blood test --release --guard
@@ -110,11 +116,18 @@ jobs:
           printf 'Workspace {\n    members: ["wasm_smoke", "ktx"]\n}\n' > "$WS_DIR/workspace.blood"
           cp -r conformance/wasm_smoke "$WS_DIR/wasm_smoke"
           cp blood-lint.json ./*.blood "$WS_DIR/ktx/"
+          # `toolchain` is root-only in Blood manifests; strip it when staging as a workspace member.
+          python3 - "$WS_DIR/ktx/package.blood" <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          text = p.read_text(encoding="utf-8")
+          p.write_text(re.sub(r'(?m)^[ \t]*toolchain[ \t]*:[ \t]*"[^"]*"[ \t]*,?[ \t]*\r?\n?', "", text), encoding="utf-8")
+          PY
           cp package.lock "$WS_DIR/package.lock"
           rm -f "$WS_DIR/ktx/"*_bench.blood
           (
             cd "$WS_DIR"
-            blood pkg fetch
+            blood pkg fetch --frozen
             blood build wasm_smoke --target wasm32-unknown-unknown --emit cdylib --release --opt z -o "$WASM_OUT"
           )
           python3 conformance/check_wasm_imports.py "$WASM_OUT" --require-export ktx_smoke_probe

@@ -68,8 +68,24 @@ jobs:
             sudo apt-get install -y --no-install-recommends build-essential lld clang
           fi
 
+      - name: Print CPU and governor info
+        run: |
+          lscpu || true
+          echo "governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unavailable)"
+
       - name: Run blood bench
-        run: blood bench --samples 15
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch --frozen
+          blood bench --samples 15 --save blood-bench.json
+
+      - name: Upload blood-bench baseline
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-bench
+          path: blood-bench.json
+          if-no-files-found: error
 
       - name: Run warm blood-bench-v1 suite
         run: |
