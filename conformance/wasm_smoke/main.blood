@@ -1,0 +1,15 @@
+namespace wasm_smoke
+
+@export("ktx_smoke_probe")
+pub fn smoke(raw: [u8], level: u32) -> u32 {
+    let limits = ktx.Limits.default()
+    let hdr = match (try { ktx.parse_header(raw, limits)? }) {
+        .Ok(h) => h,
+        .Err(_) => return 0,
+    }
+    let img = match (try { ktx.decode_level(raw, level, 0, 0, limits)? }) {
+        .Ok(i) => i,
+        .Err(_) => return hdr.pixel_width,
+    }
+    img.w ^ img.h ^ img.pixels.len().to_u32()
+}

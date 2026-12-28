@@ -1,0 +1,33 @@
+{
+  "basis_universal": {
+    "repo": "https://github.com/BinomialLLC/basis_universal.git",
+    "commit": "c0a6c16fdc2bc1e0c8478d5834fec88af3550e6a",
+    "sparse_paths": [
+      "transcoder",
+      "zstd"
+    ]
+  },
+  "glTF-Sample-Assets": {
+    "repo": "https://github.com/KhronosGroup/glTF-Sample-Assets.git",
+    "commit": "6927e3f720516e33929f0361d564a2c075f4b3d2",
+    "sparse_paths": [
+      "Models/AnisotropyBarnLamp",
+      "Models/CarConcept",
+      "Models/ChronographWatch",
+      "Models/FlightHelmet",
+      "Models/StainedGlassLamp"
+    ],
+    "expected_files": 60,
+    "expected_levels": 172,
+    "expected_suites": {
+      "ktx2_uastc_zstd": {
+        "files": 36,
+        "levels": 100
+      },
+      "ktx2_etc1s_basislz": {
+        "files": 24,
+        "levels": 72
+      }
+    }
+  }
+}

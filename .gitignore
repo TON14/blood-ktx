@@ -5,3 +5,8 @@ target/
 *.so
 *.dylib
 *.a
+conformance-report.json
+__pycache__/
+*.pyc
+conformance/.cache/
+conformance/ktx_ref/ktx_oracle

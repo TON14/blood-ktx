@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_TARBALL_URL: "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz"
+  BLOOD_TARBALL_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+          key: blood-v${{ env.BLOOD_VERSION }}-linux-x86_64-${{ env.BLOOD_TARBALL_SHA256 }}
+
+      - name: Install and verify Blood toolchain
+        run: |
+          set -euo pipefail
+          TOOLCHAIN_DIR="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          if [ ! -x "$TOOLCHAIN_DIR/blood" ]; then
+            mkdir -p "$TOOLCHAIN_DIR"
+            TARBALL="$RUNNER_TEMP/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            curl -fsSL "$BLOOD_TARBALL_URL" -o "$TARBALL"
+            echo "$BLOOD_TARBALL_SHA256  $TARBALL" | sha256sum -c -
+            tar -xzf "$TARBALL" -C "$TOOLCHAIN_DIR"
+            rm -f "$TARBALL"
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn ../default/blood "$HOME/.blood/bin/blood"
+          ln -sfn ../default/blood-dev "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Run blood check, lint, and test
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check
+          blood lint
+          blood test
+
+      - name: Build WASM smoke module and verify zero imports
+        run: |
+          set -euo pipefail
+          if ! command -v wasm-ld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld clang
+          fi
+          WS_DIR="$RUNNER_TEMP/ktx-wasm-ws"
+          WASM_OUT="$RUNNER_TEMP/ktx_smoke.wasm"
+          rm -rf "$WS_DIR"
+          mkdir -p "$WS_DIR/ktx"
+          printf 'Workspace {\n    members: ["wasm_smoke", "ktx"]\n}\n' > "$WS_DIR/workspace.blood"
+          cp -r conformance/wasm_smoke "$WS_DIR/wasm_smoke"
+          cp blood-lint.json ./*.blood "$WS_DIR/ktx/"
+          (
+            cd "$WS_DIR"
+            blood build wasm_smoke --target wasm32-unknown-unknown --emit cdylib --release --opt z -o "$WASM_OUT"
+          )
+          python3 conformance/check_wasm_imports.py "$WASM_OUT" --require-export ktx_smoke_probe

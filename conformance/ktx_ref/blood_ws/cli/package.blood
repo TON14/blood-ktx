@@ -1,0 +1,9 @@
+Package {
+    name: "ktx_oracle_cli"
+    version: "0.1.0"
+    entry: "ktx_oracle_cli.main"
+    deps: [
+        Dep { name: "ktx" }
+    ]
+    caps: [.Fs, .Env, .Stdio]
+}

@@ -1,0 +1,95 @@
+name: Conformance
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_TARBALL_URL: "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz"
+  BLOOD_TARBALL_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+          key: blood-v${{ env.BLOOD_VERSION }}-linux-x86_64-${{ env.BLOOD_TARBALL_SHA256 }}
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/upstreams
+          key: ktx-upstreams-${{ runner.os }}-${{ hashFiles('conformance/pinned-commits.json') }}
+
+      - name: Install and verify Blood toolchain
+        run: |
+          set -euo pipefail
+          TOOLCHAIN_DIR="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          if [ ! -x "$TOOLCHAIN_DIR/blood" ]; then
+            mkdir -p "$TOOLCHAIN_DIR"
+            TARBALL="$RUNNER_TEMP/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            curl -fsSL "$BLOOD_TARBALL_URL" -o "$TARBALL"
+            echo "$BLOOD_TARBALL_SHA256  $TARBALL" | sha256sum -c -
+            tar -xzf "$TARBALL" -C "$TOOLCHAIN_DIR"
+            rm -f "$TARBALL"
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn ../default/blood "$HOME/.blood/bin/blood"
+          ln -sfn ../default/blood-dev "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Run KTX2 differential conformance oracle
+        run: |
+          set -euo pipefail
+          if (! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1) || (! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential
+          fi
+          python3 conformance/run.py \
+            --fetch \
+            --cache-dir "$RUNNER_TEMP/upstreams" \
+            --report conformance-report.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload conformance report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: conformance-report
+          path: conformance-report.json
+          if-no-files-found: error
+
+  attach-report:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: conformance
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: conformance-report
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: conformance-report.json
