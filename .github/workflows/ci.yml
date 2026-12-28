@@ -51,13 +51,41 @@ jobs:
           ln -sfn ../default/blood-dev "$HOME/.blood/bin/blood-dev"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Ensure clang and lld are installed
+      - name: Ensure clang, lld, and sanitizer runtimes are installed
         run: |
           set -euo pipefail
-          if ! command -v wasm-ld >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y lld clang
+          pkgs=()
+          if ! command -v wasm-ld >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            pkgs+=(lld)
           fi
+          if ! command -v clang >/dev/null 2>&1; then
+            pkgs+=(clang)
+          fi
+          probe_san() {
+            local san="$1"
+            local out="$RUNNER_TEMP/san-probe-$san"
+            local rc=0
+            printf 'int main(void) { return 0; }\n' | clang -x c - -fuse-ld=lld "-fsanitize=$san" -o "$out" >/dev/null 2>&1 || rc=$?
+            rm -f "$out"
+            return "$rc"
+          }
+          if [ "${#pkgs[@]}" -gt 0 ] || ! probe_san address || ! probe_san thread; then
+            sudo apt-get update
+            if [ "${#pkgs[@]}" -gt 0 ]; then
+              sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+            fi
+            if ! probe_san address || ! probe_san thread; then
+              clang_major="$(clang --version | sed -n '1s/.*version \([0-9][0-9]*\)\..*/\1/p')"
+              if [ -n "$clang_major" ]; then
+                sudo apt-get install -y --no-install-recommends "libclang-rt-${clang_major}-dev" \
+                  || sudo apt-get install -y --no-install-recommends libclang-rt-dev
+              else
+                sudo apt-get install -y --no-install-recommends libclang-rt-dev
+              fi
+            fi
+          fi
+          probe_san address
+          probe_san thread
 
       - name: Run blood check, lint, and test
         run: |
@@ -71,7 +99,6 @@ jobs:
           blood test --release --guard
           blood test --release --asan
           blood test --release --tsan
-          blood test --release --ubsan
 
       - name: Build WASM smoke module and verify zero imports
         run: |

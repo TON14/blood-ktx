@@ -259,7 +259,7 @@ def main() -> int:
         "--out",
         dest="report",
         type=pathlib.Path,
-        default=pathlib.Path("bench-report.json"),
+        default=pathlib.Path("benchmark-report.json"),
     )
     parser.add_argument("--summary", type=pathlib.Path)
     args = parser.parse_args()
