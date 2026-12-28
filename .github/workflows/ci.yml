@@ -51,6 +51,14 @@ jobs:
           ln -sfn ../default/blood-dev "$HOME/.blood/bin/blood-dev"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      - name: Ensure clang and lld are installed
+        run: |
+          set -euo pipefail
+          if ! command -v wasm-ld >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld clang
+          fi
+
       - name: Run blood check, lint, and test
         run: |
           set -euo pipefail
@@ -68,10 +76,6 @@ jobs:
       - name: Build WASM smoke module and verify zero imports
         run: |
           set -euo pipefail
-          if ! command -v wasm-ld >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends lld clang
-          fi
           WS_DIR="$RUNNER_TEMP/ktx-wasm-ws"
           WASM_OUT="$RUNNER_TEMP/ktx_smoke.wasm"
           rm -rf "$WS_DIR"
