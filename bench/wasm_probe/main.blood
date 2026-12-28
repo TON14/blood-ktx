@@ -1,25 +1,25 @@
 namespace wasm_bench
 
 @export("ktx_bench_decode")
-pub fn bench_decode(raw: [u8], level: u32) -> u32 {
+pub fn bench_decode(raw: [u8], level: u32) -> i64 {
     let img = match (try { ktx.decode_level(raw, level, 0, 0, ktx.Limits.default())? }) {
         .Ok(im) => im,
-        .Err(_) => return 0,
+        .Err(_) => return -1,
     }
     let px = img.pixels.view_of()
     let n = px.len()
-    if n == 0 { return 0 }
-    n.to_u32() ^ (px[0].to_u32() << 16) ^ px[n - 1].to_u32()
+    if n == 0 { return -1 }
+    (n.to_u32() ^ (px[0].to_u32() << 16) ^ px[n - 1].to_u32()).to_i64()
 }
 
 @export("ktx_bench_decode_sha256")
-pub fn bench_decode_sha256(raw: [u8], level: u32, mut out32: [u8]) -> u32 {
-    if out32.len() < 32 { return 0 }
+pub fn bench_decode_sha256(raw: [u8], level: u32, mut out32: [u8]) -> i64 {
+    if out32.len() < 32 { return -1 }
     let img = match (try { ktx.decode_level(raw, level, 0, 0, ktx.Limits.default())? }) {
         .Ok(im) => im,
-        .Err(_) => return 0,
+        .Err(_) => return -1,
     }
     let dig = std.crypto.sha256(img.pixels.view_of())
     for i in 0..32 { out32[i] = dig[i] }
-    img.pixels.len().to_u32()
+    img.pixels.len().to_i64()
 }

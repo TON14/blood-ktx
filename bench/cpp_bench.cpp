@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -85,7 +86,6 @@ struct Sha256 {
         while (buf_len != 56) update(&zero, 1);
         uint8_t len_be[8];
         for (int i = 0; i < 8; ++i) len_be[7 - i] = uint8_t(bits >> (i * 8));
-        total_len -= 0; // unused after here
         std::memcpy(buf + 56, len_be, 8);
         compress(buf);
         static constexpr char hexchars[] = "0123456789abcdef";
@@ -123,6 +123,11 @@ bool decode_one(const Job& job, std::vector<uint8_t>& out, uint32_t& out_w, uint
     basist::ktx2_image_level_info li;
     if (!tc.get_image_level_info(li, job.level, 0, 0)) return false;
     size_t pix = static_cast<size_t>(li.m_orig_width) * static_cast<size_t>(li.m_orig_height);
+    if ((li.m_orig_height != 0 && pix / li.m_orig_height != li.m_orig_width) ||
+        pix > std::numeric_limits<uint32_t>::max() ||
+        pix > std::numeric_limits<size_t>::max() / 4) {
+        return false;
+    }
     out.resize(pix * 4);
     if (!tc.transcode_image_level(
             job.level, 0, 0, out.data(), static_cast<uint32_t>(pix),
@@ -173,6 +178,10 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::streamsize sz = f.tellg();
+        if (sz < 0 || static_cast<uint64_t>(sz) > std::numeric_limits<uint32_t>::max()) {
+            fprintf(stderr, "invalid file size: %s\n", path.c_str());
+            return 1;
+        }
         f.seekg(0, std::ios::beg);
         std::vector<uint8_t> buf(static_cast<size_t>(sz));
         if (sz > 0 && !f.read(reinterpret_cast<char*>(buf.data()), sz)) {

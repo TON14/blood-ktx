@@ -8,6 +8,10 @@ if (!wasmPath || !manifestPath || !warmupStr || !itersStr) {
 }
 const warmup = Number(warmupStr);
 const iters = Number(itersStr);
+if (!Number.isInteger(warmup) || warmup < 0 || !Number.isInteger(iters) || iters < 1) {
+  console.error("warmup must be an integer >= 0 and iters must be an integer >= 1");
+  process.exit(2);
+}
 
 const wasmBytes = fs.readFileSync(wasmPath);
 const { instance } = await WebAssembly.instantiate(wasmBytes, {});
@@ -15,8 +19,13 @@ const ex = instance.exports;
 if (typeof ex.__wasm_call_ctors === "function") {
   ex.__wasm_call_ctors();
 }
-if (typeof ex.blood_alloc !== "function" || typeof ex.blood_free !== "function") {
-  console.error("missing blood_alloc/blood_free exports");
+if (
+  typeof ex.blood_alloc !== "function" ||
+  typeof ex.blood_free !== "function" ||
+  typeof ex.ktx_bench_decode !== "function" ||
+  typeof ex.ktx_bench_decode_sha256 !== "function"
+) {
+  console.error("missing required WASM exports");
   process.exit(1);
 }
 
@@ -27,7 +36,7 @@ const lines = fs
 
 const jobs = lines.map((line) => {
   const [id, suite, filePath, levelStr] = line.split("\t");
-  return { id, suite, data: fs.readFileSync(filePath), level: Number(levelStr) >>> 0 };
+  return { id, suite, filePath, data: fs.readFileSync(filePath), level: Number(levelStr) >>> 0 };
 });
 
 function stageBytes(buf) {
@@ -56,12 +65,11 @@ if (digestPtr === 0) throw new Error("digest alloc failed");
 // Pre-stage unique file buffers once in linear memory so timing measures decode, not JS memcpy.
 const fileCache = new Map();
 for (const job of jobs) {
-  const key = job.id.split("#")[0];
-  if (!fileCache.has(key)) {
+  if (!fileCache.has(job.filePath)) {
     const ptr = stageBytes(job.data);
-    fileCache.set(key, { ptr, len: job.data.byteLength });
+    fileCache.set(job.filePath, { ptr, len: job.data.byteLength });
   }
-  job.staged = fileCache.get(key);
+  job.staged = fileCache.get(job.filePath);
 }
 
 const hashes = new Array(jobs.length);
@@ -75,11 +83,12 @@ for (let w = 0; w < Math.max(1, warmup); w++) {
   etc1sBytes = 0;
   for (let i = 0; i < jobs.length; i++) {
     const job = jobs[i];
-    const n = ex.ktx_bench_decode_sha256(job.staged.ptr, job.staged.len, job.level, digestPtr, 32) >>> 0;
-    if (n === 0) {
+    const nBig = ex.ktx_bench_decode_sha256(job.staged.ptr, job.staged.len, job.level, digestPtr, 32);
+    if (nBig < 0n) {
       console.error(`wasm decode failed: ${job.id}`);
       process.exit(1);
     }
+    const n = Number(nBig);
     totalBytes += n;
     if (job.suite === "ktx2_uastc_zstd") uastcBytes += n;
     else if (job.suite === "ktx2_etc1s_basislz") etc1sBytes += n;
@@ -92,7 +101,7 @@ for (let w = 0; w < Math.max(1, warmup); w++) {
 const totalMs = [];
 const uastcMs = [];
 const etc1sMs = [];
-let sink = 0;
+let sink = 0n;
 
 for (let it = 0; it < iters; it++) {
   let tu = 0;
@@ -101,16 +110,16 @@ for (let it = 0; it < iters; it++) {
   for (let i = 0; i < jobs.length; i++) {
     const job = jobs[i];
     const j0 = performance.now();
-    const res = ex.ktx_bench_decode(job.staged.ptr, job.staged.len, job.level) >>> 0;
+    const res = ex.ktx_bench_decode(job.staged.ptr, job.staged.len, job.level);
     const j1 = performance.now();
-    if (res === 0) {
+    if (res < 0n) {
       console.error(`wasm decode failed iter=${it}: ${job.id}`);
       process.exit(1);
     }
     const dt = j1 - j0;
     if (job.suite === "ktx2_uastc_zstd") tu += dt;
     else if (job.suite === "ktx2_etc1s_basislz") te += dt;
-    sink = (sink + res) >>> 0;
+    sink = (sink + res) & 0xffffffffffffffffn;
   }
   const t1 = performance.now();
   totalMs.push(t1 - t0);
@@ -121,7 +130,7 @@ for (let it = 0; it < iters; it++) {
 for (const { ptr, len } of fileCache.values()) ex.blood_free(ptr, len);
 ex.blood_free(digestPtr, 32);
 
-if (sink === 0xdeadbeef) console.log("impossible");
+if (sink === 0xdeadbeefn) console.log("impossible");
 console.log(
   `SUMMARY\t${median(totalMs).toFixed(4)}\t${totalBytes}\t${median(uastcMs).toFixed(4)}\t${uastcBytes}\t${median(etc1sMs).toFixed(4)}\t${etc1sBytes}`,
 );

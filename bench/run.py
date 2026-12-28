@@ -42,12 +42,11 @@ def run_with_rusage(
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
     )
     assert proc.stdout is not None and proc.stderr is not None
-    out_chunks: list[str] = []
-    err_chunks: list[str] = []
-    # Read pipes until EOF before wait4 so large outputs cannot deadlock.
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    # Read raw bytes until EOF before wait4 so UTF-8 codepoints spanning reads stay intact.
     import selectors
 
     sel = selectors.DefaultSelector()
@@ -56,17 +55,20 @@ def run_with_rusage(
     try:
         while sel.get_map():
             for key, _ in sel.select():
-                chunk = os.read(key.fileobj.fileno(), 65536).decode("utf-8", errors="replace")
+                chunk = os.read(key.fileobj.fileno(), 65536)
                 if not chunk:
                     sel.unregister(key.fileobj)
                 else:
                     key.data.append(chunk)
     finally:
         sel.close()
+        proc.stdout.close()
+        proc.stderr.close()
     _, status, rusage = os.wait4(proc.pid, 0)
-    stdout = "".join(out_chunks)
-    stderr = "".join(err_chunks)
     rc = os.waitstatus_to_exitcode(status)
+    proc.returncode = rc
+    stdout = b"".join(out_chunks).decode("utf-8", errors="replace")
+    stderr = b"".join(err_chunks).decode("utf-8", errors="replace")
     if rc != 0:
         raise RuntimeError(
             f"command failed ({rc}): {' '.join(cmd)}\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -115,14 +117,18 @@ def parse_bench_output(text: str, ns_mode: bool = False) -> tuple[dict, dict[str
     return summary, hashes
 
 
+KTX2_MAGIC = b"\xABKTX 20\xBB\r\n\x1A\n"
+
+
 def build_manifest(samples_dir: pathlib.Path, out_path: pathlib.Path) -> tuple[int, int]:
     entries: list[str] = []
     n_files = 0
     for path in sorted(samples_dir.rglob("*.ktx2")):
         if not path.is_file():
             continue
-        hdr = path.read_bytes()[:80]
-        if len(hdr) < 80:
+        with path.open("rb") as f:
+            hdr = f.read(80)
+        if len(hdr) < 80 or hdr[:12] != KTX2_MAGIC:
             continue
         _vk, _ts, _pw, _ph, _pd, _la, _fa, lv, sc = struct.unpack_from("<9I", hdr, 12)
         if sc not in (1, 2):
@@ -222,12 +228,13 @@ def write_summary(path: pathlib.Path, report: dict) -> None:
         lines.append(
             f"| Node.js/V8 WASM (`--opt 3`, 0 imports) | {wn['total_ms']:.2f} | {wn['total_mb_per_s']:.1f} | {wn['suites']['ktx2_uastc_zstd']['mb_per_s']:.1f} | {wn['suites']['ktx2_etc1s_basislz']['mb_per_s']:.1f} | {wn['peak_rss_kb']} |"
         )
-    lines.extend(
-        [
-            "",
-            f"- **WASM smoke (`--opt z`):** `{ws['raw_bytes']}` B raw, `{ws['gzip9_bytes']}` B gzip `-9`, `{ws['imports']}` imports.",
-        ]
-    )
+    lines.append("")
+    if ws:
+        lines.append(
+            f"- **WASM smoke (`--opt z`):** `{ws['raw_bytes']}` B raw, `{ws['gzip9_bytes']}` B gzip `-9`, `{ws['imports']}` imports."
+        )
+    else:
+        lines.append("- **WASM smoke (`--opt z`):** skipped.")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -256,6 +263,14 @@ def main() -> int:
     )
     parser.add_argument("--summary", type=pathlib.Path)
     args = parser.parse_args()
+    if args.threads < 1:
+        parser.error("--threads must be >= 1")
+    if args.warmup < 0:
+        parser.error("--warmup must be >= 0")
+    if args.iters < 1:
+        parser.error("--iters must be >= 1")
+    if args.wasm_iters < 1:
+        parser.error("--wasm-iters must be >= 1")
 
     pinned = json.loads((REPO_ROOT / "conformance" / "pinned-commits.json").read_text(encoding="utf-8"))
     if args.basis_dir:
@@ -284,6 +299,8 @@ def main() -> int:
         cpp_bin, cpp_cmd = compile_cpp_bench(basis_dir, work_dir)
         cpp_out, cpp_rss = run_with_rusage([str(cpp_bin), str(manifest), str(args.warmup), str(args.iters)])
         cpp_sum, ref_hashes = parse_bench_output(cpp_out, ns_mode=False)
+        if len(ref_hashes) != n_levels:
+            raise RuntimeError(f"cpp_bench returned {len(ref_hashes)} hashes, expected {n_levels}")
         cpp_sum["peak_rss_kb"] = cpp_rss
 
         ws_dir = prepare_blood_ws(
@@ -355,7 +372,7 @@ def main() -> int:
             if node_bin:
                 node_ver = conf_run.run_cmd([node_bin, "--version"], capture=True).stdout.strip()
                 wn_out, wn_rss = run_with_rusage(
-                    [node_bin, str(BENCH_DIR / "wasm_node.mjs"), str(bench_wasm), str(manifest), "1", str(args.wasm_iters)]
+                    [node_bin, str(BENCH_DIR / "wasm_node.mjs"), str(bench_wasm), str(manifest), str(args.warmup), str(args.wasm_iters)]
                 )
                 wn_sum, wn_hashes = parse_bench_output(wn_out, ns_mode=False)
                 verify_hashes("wasm_node_v8", ref_hashes, wn_hashes)

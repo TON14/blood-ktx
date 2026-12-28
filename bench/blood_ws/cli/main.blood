@@ -74,6 +74,10 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.T
             return 1
         }
         let lvl = try { std.num.parse_u64(parts[3])? } catch { _ => { outln("bad level"); return 1 } }
+        if lvl > u32.MAX.to_u64() {
+            outln("level exceeds u32 max")
+            return 1
+        }
         let data = try { std.sys.Fs.read(parts[2])? } catch { e => { outln("read asset err: ${e}"); return 1 } }
         jobs.push(Job { id: parts[0].clone(), suite: parts[1].clone(), data, level: lvl.to_u32() })
     }

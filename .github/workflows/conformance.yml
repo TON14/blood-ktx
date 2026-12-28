@@ -61,9 +61,9 @@ jobs:
       - name: Run KTX2 differential conformance oracle
         run: |
           set -euo pipefail
-          if (! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1) || (! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1); then
+          if (! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1) || (! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1) || ! command -v zstd >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends build-essential
+            sudo apt-get install -y --no-install-recommends build-essential zstd
           fi
           python3 conformance/run.py \
             --fetch \

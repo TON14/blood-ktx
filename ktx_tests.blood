@@ -569,6 +569,26 @@ test "parallel decode equals sequential across UASTC NONE/Zstd, edges, ETC1S, an
     assert par_err.is_err()
 }
 
+priv fn make_mode14_block(r0: u64, r1: u64, g0: u64, g1: u64, b0: u64, b1: u64, a0: u64, a1: u64, seed: u64) -> Vec<u8> {
+    // Mode 14: 5 code bits (0x0D) + 23 hint + 8x8b RGBA eps (range 20, flat) + 1b anchor + 15x2b weights = 123b
+    let w = bw_new()
+    bw_put(mut w, 0x0D, 5)
+    bw_put(mut w, 0, 23)
+    bw_put(mut w, r0, 8)
+    bw_put(mut w, r1, 8)
+    bw_put(mut w, g0, 8)
+    bw_put(mut w, g1, 8)
+    bw_put(mut w, b0, 8)
+    bw_put(mut w, b1, 8)
+    bw_put(mut w, a0, 8)
+    bw_put(mut w, a1, 8)
+    bw_put(mut w, seed & 1, 1)
+    for p in 1..16 {
+        bw_put(mut w, (seed + p) & 3, 2)
+    }
+    bw_finish(move w)
+}
+
 test "uastc single-subset simd matches scalar astc_interp_scaled bit-for-bit" {
     let blk = make_mode18_block(17)
     let simd_out: [u8; 64] = [0u8; 64]
@@ -600,6 +620,32 @@ test "uastc single-subset simd matches scalar astc_interp_scaled bit-for-bit" {
     // Check 255 endpoint rounding invariance
     assert astc_interp_scaled(65535, 65535, 0) == 255
     assert astc_interp_scaled(65535, 65535, 64) == 255
+
+    // Non-opaque alpha single-subset RGBA block (mode 14, flat 8-bit endpoints, 2-bit weights)
+    let m14 = make_mode14_block(10, 250, 200, 30, 50, 180, 0, 213, 3)
+    let m14_out: [u8; 64] = [0u8; 64]
+    decode_uastc_block(m14.view_of(), mut m14_out)?
+    let b14 = Bits128 {
+        lo: std.bytes.load_u64_le(m14.view_of(), 0),
+        hi: std.bytes.load_u64_le(m14.view_of(), 8),
+    }
+    let o14: u32 = 92 // 5 + 23 + 64
+    let aw0 = WEIGHTS_2[b128_take(b14, mut o14, 1).to_u64()]
+    let l_r: u32 = (10 << 8) | 10; let h_r: u32 = (250 << 8) | 250
+    let l_g: u32 = (200 << 8) | 200; let h_g: u32 = (30 << 8) | 30
+    let l_b: u32 = (50 << 8) | 50; let h_b: u32 = (180 << 8) | 180
+    let l_a: u32 = 0; let h_a: u32 = (213 << 8) | 213
+    assert m14_out[0] == astc_interp_scaled(l_r, h_r, aw0).to_u8()
+    assert m14_out[1] == astc_interp_scaled(l_g, h_g, aw0).to_u8()
+    assert m14_out[2] == astc_interp_scaled(l_b, h_b, aw0).to_u8()
+    assert m14_out[3] == astc_interp_scaled(l_a, h_a, aw0).to_u8()
+    for i in 1..16 {
+        let aw = WEIGHTS_2[b128_take(b14, mut o14, 2).to_u64()]
+        assert m14_out[i * 4] == astc_interp_scaled(l_r, h_r, aw).to_u8()
+        assert m14_out[i * 4 + 1] == astc_interp_scaled(l_g, h_g, aw).to_u8()
+        assert m14_out[i * 4 + 2] == astc_interp_scaled(l_b, h_b, aw).to_u8()
+        assert m14_out[i * 4 + 3] == astc_interp_scaled(l_a, h_a, aw).to_u8()
+    }
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
@@ -630,6 +676,7 @@ test "property: mutated KTX2 headers/DFD/payloads never trap" {
     let empty_kvd: [u8; 0] = []
     let seed_etc1s = build_etc1s_ktx2(4, 4, true, 0, empty_kvd, 0, 0)
     let lim = Limits.default()
+    let ok_hits = std.sync.Atomic.new<u64>(0)
     verify.property(verify.TrialOptions { seed: 2026, trials: 120, name: "ktx_mutated_no_trap" }) { mut t =>
         let use_etc = t.pick(2) == 1
         let buf = if use_etc { seed_etc1s.clone() } else { seed_uastc.clone() }
@@ -643,6 +690,7 @@ test "property: mutated KTX2 headers/DFD/payloads never trap" {
         let slice = buf.view_of()[0..trunc_len]
         match (try { decode_level(slice, 0, 0, 0, lim)? }) {
             .Ok(img) => {
+                let _ = ok_hits.fetch_add(1, std.sync.Ordering.Relaxed)
                 if img.w == 0 || img.h == 0 { return false }
                 let want = img.w.to_u64() * img.h.to_u64() * 4
                 img.pixels.len() == want
@@ -650,6 +698,7 @@ test "property: mutated KTX2 headers/DFD/payloads never trap" {
             .Err(_) => true,
         }
     }
+    assert ok_hits.load(std.sync.Ordering.Acquire) > 0
 }
 
 test "property: parallel UASTC decode equals sequential on arbitrary sizes and blocks" {

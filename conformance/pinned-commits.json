@@ -19,6 +19,8 @@
     ],
     "expected_files": 60,
     "expected_levels": 172,
+    "expected_none_files": 103,
+    "expected_none_levels": 103,
     "expected_suites": {
       "ktx2_uastc_zstd": {
         "files": 36,

@@ -19,7 +19,7 @@ SUITE_NAMES = {
 }
 
 
-def build_uastc_none_ktx2(w: int, h: int, raw_blocks: bytes, dfd: bytes) -> bytes:
+def build_uastc_none_ktx2(w: int, h: int, raw_blocks: bytes, dfd: bytes, layers: int = 0, faces: int = 1) -> bytes:
     """Wrap raw 4x4 UASTC blocks into a 16-byte-aligned KTX2 (supercompression=0)."""
     dfd_mut = bytearray(dfd)
     dfd_mut[20] = 16  # bytesPlane0 = 16 for uncompressed UASTC
@@ -29,7 +29,7 @@ def build_uastc_none_ktx2(w: int, h: int, raw_blocks: bytes, dfd: bytes) -> byte
     hdr = bytearray(KTX2_MAGIC)
     hdr += struct.pack(
         "<9I4I2Q",
-        0, 1, w, h, 0, 0, 1, 1, 0,
+        0, 1, w, h, 0, layers, faces, 1, 0,
         dfd_off, len(dfd_mut), 0, 0,
         0, 0,
     )
@@ -106,7 +106,10 @@ def unwrap_uastc_zstd_to_none(
     dfd = data[dfd_off : dfd_off + dfd_len]
     if dfd[12] != 166:
         return False
-    bo, bl, ul = struct.unpack_from("<3Q", data, 80 + level * 24)
+    idx_off = 80 + level * 24
+    if idx_off + 24 > len(data):
+        return False
+    bo, bl, ul = struct.unpack_from("<3Q", data, idx_off)
     if bo + bl > len(data):
         return False
     proc = subprocess.run(
@@ -118,7 +121,7 @@ def unwrap_uastc_zstd_to_none(
         return False
     w = max(1, pw >> level)
     h = max(1, ph >> level)
-    out_path.write_bytes(build_uastc_none_ktx2(w, h, proc.stdout, dfd))
+    out_path.write_bytes(build_uastc_none_ktx2(w, h, proc.stdout, dfd, layers=_la, faces=_fa))
     return True
 
 
@@ -351,13 +354,18 @@ def main() -> int:
             for lvl in check_levels:
                 compare_pair(sc, path, lvl, rel, stats[sc])
 
+        real_sc0_levels = stats[0]["total"]
         none_extra_files = 0
+        missing_zstd = False
         if args.verify_none:
             none_dir = pathlib.Path(tmp) / "none_ktx2"
             none_dir.mkdir(parents=True, exist_ok=True)
             zstd_bin = shutil.which("zstd")
-            none_cases: list[tuple[pathlib.Path, str]] = make_synthetic_uastc_none_cases(none_dir)
-            if zstd_bin:
+            if not zstd_bin:
+                missing_zstd = True
+                failures.append("MISSING_TOOL: --verify-none requires zstd CLI to unwrap real Khronos UASTC levels")
+            else:
+                none_cases: list[tuple[pathlib.Path, str]] = make_synthetic_uastc_none_cases(none_dir)
                 idx = 0
                 for path, _pw, _ph, lv, sc in files:
                     if sc != 2:
@@ -377,11 +385,9 @@ def main() -> int:
                             stats[0]["total"] += 1
                             stats[0]["failed"] += 1
                             failures.append(f"FAIL [sc=0] unwrap failed for {rel} L{lvl}")
-            else:
-                print("note: zstd CLI not found; running synthetic NONE vectors only")
-            none_extra_files = len(none_cases)
-            for np, label in none_cases:
-                compare_pair(0, np, 0, label, stats[0])
+                none_extra_files = len(none_cases)
+                for np, label in none_cases:
+                    compare_pair(0, np, 0, label, stats[0])
 
     suites = []
     for sc in (2, 1, 0):
@@ -402,7 +408,7 @@ def main() -> int:
             }
         )
 
-    corpus_levels = stats[1]["total"] + stats[2]["total"] + (0 if args.verify_none else stats[0]["total"])
+    corpus_levels = stats[1]["total"] + stats[2]["total"] + real_sc0_levels
     total_levels = sum(s["total"] for s in stats.values())
     total_passed = sum(s["passed"] for s in stats.values())
     total_failed = sum(s["failed"] for s in stats.values())
@@ -412,7 +418,7 @@ def main() -> int:
         failures.append("EMPTY: found 0 supported .ktx2 files")
     if total_levels == 0:
         failures.append("EMPTY: checked 0 mip levels")
-    if args.verify_none and stats[0]["total"] == 0:
+    if args.verify_none and not missing_zstd and stats[0]["total"] == 0:
         failures.append("EMPTY: --verify-none checked 0 NONE cases")
     if args.expected_files is not None and len(files) != args.expected_files:
         failures.append(
@@ -438,6 +444,7 @@ def main() -> int:
     overall_ok = (
         len(files) > 0
         and total_levels > 0
+        and not missing_zstd
         and (not args.verify_none or stats[0]["total"] > 0)
         and total_failed == 0
         and total_false_accepts == 0
@@ -479,7 +486,7 @@ def main() -> int:
 
     if not overall_ok:
         for failure in failures:
-            if failure.startswith(("EMPTY:", "COUNT:", "UNSUPPORTED ")):
+            if failure.startswith(("EMPTY:", "COUNT:", "UNSUPPORTED ", "MISSING_TOOL:")):
                 print(f"error: {failure}", file=sys.stderr)
         return 1
     return 0

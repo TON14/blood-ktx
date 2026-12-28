@@ -308,10 +308,21 @@ def main() -> int:
         else (samples_spec.get("expected_levels") if use_pinned_counts else None)
     )
     expected_suites = (
-        samples_spec.get("expected_suites", {})
+        dict(samples_spec.get("expected_suites", {}))
         if (use_pinned_counts and args.expected_files is None and args.expected_levels is None)
         else {}
     )
+    if (
+        use_pinned_counts
+        and args.expected_files is None
+        and args.expected_levels is None
+        and "expected_none_files" in samples_spec
+        and "expected_none_levels" in samples_spec
+    ):
+        expected_suites["ktx2_none"] = {
+            "files": samples_spec["expected_none_files"],
+            "levels": samples_spec["expected_none_levels"],
+        }
 
     oracle_cpp = conf_dir / "ktx_ref" / "ktx_oracle.cpp"
     verify_py = conf_dir / "ktx_ref" / "verify_ktx.py"
