@@ -59,6 +59,11 @@ jobs:
           blood check
           blood lint
           blood test
+          blood test --release
+          blood test --release --guard
+          blood test --release --asan
+          blood test --release --tsan
+          blood test --release --ubsan
 
       - name: Build WASM smoke module and verify zero imports
         run: |

@@ -8,6 +8,7 @@ target/
 *.a
 conformance-report.json
 bench-report.json
+benchmark-report.json
 __pycache__/
 *.pyc
 conformance/.cache/

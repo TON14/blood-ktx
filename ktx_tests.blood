@@ -701,9 +701,9 @@ test "property: mutated KTX2 headers/DFD/payloads never trap" {
     assert ok_hits.load(std.sync.Ordering.Acquire) > 0
 }
 
-test "property: parallel UASTC decode equals sequential on arbitrary sizes and blocks" {
+priv fn par_eq_seq_proof(seed: u64, trials: u64, name: str, flip_last_bit: bool) -> verify.Proof<()> needs { std.tasks.Tasks } {
     let lim = Limits.default()
-    verify.property(verify.TrialOptions { seed: 4242, trials: 32, name: "ktx_par_eq_seq" }) { mut t =>
+    verify.check(verify.TrialOptions { seed, trials, name: name.clone() }) { mut t =>
         let w = (t.pick(36) + 1).to_u32()
         let h = (t.pick(36) + 1).to_u32()
         let bw = (w.to_u64() + 3) / 4
@@ -722,12 +722,33 @@ test "property: parallel UASTC decode equals sequential on arbitrary sizes and b
             .Ok(im) => im,
             .Err(_) => return false,
         }
-        let par = provide { std.tasks.PoolTasks } {
-            match (try { decode_uastc_level_par(ktx_buf.view_of(), 0, 0, 0, lim)? }) {
-                .Ok(im) => im,
-                .Err(_) => return false,
-            }
+        let par = match (try { decode_uastc_level_par(ktx_buf.view_of(), 0, 0, 0, lim)? }) {
+            .Ok(im) => im,
+            .Err(_) => return false,
+        }
+        if flip_last_bit && par.pixels.len() > 0 {
+            let last = par.pixels.len() - 1
+            par.pixels[last] = par.pixels[last] ^ 1
         }
         par.w == seq.w && par.h == seq.h && par.pixels == seq.pixels
     }
+}
+
+test "property: parallel UASTC decode equals sequential on arbitrary sizes and blocks" {
+    let proof = provide { std.tasks.PoolTasks } {
+        par_eq_seq_proof(4242, 32, "ktx_par_eq_seq", false)
+    }
+    proof.assert_ok()
+}
+
+test "mutation: verify.breaks catches broken par == seq mutant" {
+    let mutant = provide { std.tasks.PoolTasks } {
+        par_eq_seq_proof(4242, 32, "ktx_par_eq_seq_mutant", true)
+    }
+    verify.breaks(
+        "par_last_pixel_bit_flip",
+        mutant,
+        op: Option.Some("property"),
+        kind: Option.Some(verify.FailureKind.Custom("falsified")),
+    ).assert_caught()
 }
