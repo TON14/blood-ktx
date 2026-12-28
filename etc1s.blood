@@ -25,7 +25,7 @@ priv const ETC1_INTEN: [[i32; 4]; 8] = [
 
 @derive(Copy)
 priv struct BitReader {
-    buf: u32
+    buf: u64
     bits: u32
     pos: u64
     consumed: u64
@@ -36,10 +36,12 @@ priv fn br_new(data: [u8]) -> BitReader {
     BitReader { buf: 0, bits: 0, pos: 0, consumed: 0, total_bits: data.len() * 8 }
 }
 
-priv fn br_refill(mut r: BitReader, data: [u8]) {
-    while r.bits <= 24 {
-        let b: u32 = if r.pos < data.len() {
-            let v = data[r.pos].to_u32()
+@cold
+@overflow(wrap)
+priv fn br_refill_tail(mut r: BitReader, data: [u8]) {
+    while r.bits <= 56 {
+        let b: u64 = if r.pos < data.len() {
+            let v = data[r.pos].to_u64()
             r.pos = r.pos + 1
             v
         } else {
@@ -50,6 +52,21 @@ priv fn br_refill(mut r: BitReader, data: [u8]) {
     }
 }
 
+@inline
+@overflow(wrap)
+priv fn br_refill(mut r: BitReader, data: [u8]) {
+    if r.bits <= 32 && r.pos + 4 <= data.len() {
+        let w = std.bytes.load_u32_le(data, r.pos).to_u64()
+        r.buf = r.buf | (w << r.bits.to_u8())
+        r.pos = r.pos + 4
+        r.bits = r.bits + 32
+        return
+    }
+    br_refill_tail(mut r, data)
+}
+
+@inline
+@overflow(wrap)
 priv fn br_get(mut r: BitReader, data: [u8], n: u32) -> u32 fails { Error } {
     if n == 0 { return 0 }
     if n > 25 { fail Error.new("ETC1S bit read exceeds 25 bits") }
@@ -59,8 +76,8 @@ priv fn br_get(mut r: BitReader, data: [u8], n: u32) -> u32 fails { Error } {
     if r.bits < n {
         br_refill(mut r, data)
     }
-    let mask = (1u32 << n.to_u8()) - 1
-    let v = r.buf & mask
+    let mask = (1u64 << n.to_u8()) - 1
+    let v = (r.buf & mask).to_u32()
     r.buf = r.buf >> n.to_u8()
     r.bits = r.bits - n
     r.consumed = r.consumed + n.to_u64()
@@ -140,7 +157,7 @@ priv fn huff_build(code_sizes: [u8]) -> HuffTable fails { Error } {
             rev = (rev << 1) | (tmp & 1)
             tmp = tmp >> 1
         }
-        if cs <= 10 {
+        if cs <= HUFF_FAST_BITS.to_u32() {
             let entry = ((cs << 16) | sym.to_u32()).to_i32()
             let step = 1u64 << cs.to_u8()
             let slot = rev.to_u64()
@@ -163,7 +180,7 @@ priv fn huff_build(code_sizes: [u8]) -> HuffTable fails { Error } {
             } else if node > 0 {
                 fail Error.new("ETC1S Huffman prefix collision")
             }
-            let cur_bit = 10u32
+            let cur_bit = HUFF_FAST_BITS.to_u32()
             while cur_bit < cs {
                 let bit = ((rev >> cur_bit.to_u8()) & 1).to_u64()
                 let ti = (-node - 1).to_u64() + bit
@@ -192,29 +209,17 @@ priv fn huff_build(code_sizes: [u8]) -> HuffTable fails { Error } {
     HuffTable { lookup, tree, valid: true }
 }
 
-priv fn br_huff(mut r: BitReader, data: [u8], tbl: HuffTable) -> u32 fails { Error } {
-    if !tbl.valid { fail Error.new("ETC1S decode from invalid Huffman table") }
-    if r.bits < 16 {
-        br_refill(mut r, data)
-    }
-    let sym = tbl.lookup[(r.buf & (HUFF_FAST_SIZE - 1).to_u32()).to_u64()]
-    if sym > 0 {
-        let len = (sym >> 16).to_u32()
-        if r.consumed > r.total_bits || len.to_u64() > r.total_bits - r.consumed {
-            fail Error.new("ETC1S Huffman unexpected EOF")
-        }
-        r.buf = r.buf >> len.to_u8()
-        r.bits = r.bits - len
-        r.consumed = r.consumed + len.to_u64()
-        return (sym & 0xFFFF).to_u32()
-    }
+@cold
+@overflow(wrap)
+priv fn br_huff_slow(mut r: BitReader, tbl: HuffTable, init_sym: i32) -> u32 fails { Error } {
+    let sym = init_sym
     if sym == 0 {
         fail Error.new("ETC1S Huffman invalid zero code entry")
     }
-    let code_len: u32 = 10
+    let code_len: u32 = HUFF_FAST_BITS.to_u32()
     while sym < 0 {
         if code_len >= 17 { fail Error.new("ETC1S Huffman code exceeds max length") }
-        let bit = ((r.buf >> code_len.to_u8()) & 1).to_u64()
+        let bit = (r.buf >> code_len.to_u8()) & 1
         code_len = code_len + 1
         let ti = (-sym - 1).to_u64() + bit
         if ti >= tbl.tree.len() { fail Error.new("ETC1S Huffman tree OOB during decode") }
@@ -230,6 +235,27 @@ priv fn br_huff(mut r: BitReader, data: [u8], tbl: HuffTable) -> u32 fails { Err
     r.bits = r.bits - code_len
     r.consumed = r.consumed + code_len.to_u64()
     (sym - 1).to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn br_huff(mut r: BitReader, data: [u8], tbl: HuffTable) -> u32 fails { Error } {
+    if !tbl.valid { fail Error.new("ETC1S decode from invalid Huffman table") }
+    if r.bits < 16 {
+        br_refill(mut r, data)
+    }
+    let sym = tbl.lookup[r.buf & (HUFF_FAST_SIZE - 1)]
+    if sym > 0 {
+        let len = (sym >> 16).to_u32()
+        if r.consumed > r.total_bits || len.to_u64() > r.total_bits - r.consumed {
+            fail Error.new("ETC1S Huffman unexpected EOF")
+        }
+        r.buf = r.buf >> len.to_u8()
+        r.bits = r.bits - len
+        r.consumed = r.consumed + len.to_u64()
+        return (sym & 0xFFFF).to_u32()
+    }
+    br_huff_slow(mut r, tbl, sym)?
 }
 
 priv fn read_huff_table(mut r: BitReader, data: [u8]) -> HuffTable fails { Error } {
@@ -425,15 +451,91 @@ priv fn decode_tables(data: [u8]) -> Etc1sTables fails { Error } {
     }
 }
 
+@inline
+@overflow(wrap)
 priv fn clamp_u8(v: i32) -> u8 {
     if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
 }
 
+@inline
+@overflow(wrap)
 priv fn expand_c5(c: u8) -> i32 {
     let x = c.to_i32()
     (x << 3) | (x >> 2)
 }
 
+@inline
+@overflow(wrap)
+priv fn decode_etc1s_block_into(
+    ep: Etc1sEndpoint,
+    sel_rows: [u8; 4],
+    w64: u64,
+    h64: u64,
+    bx: u64,
+    by: u64,
+    has_alpha: bool,
+    is_alpha_slice: bool,
+    mut out_rgba: [u8],
+) {
+    let inten = ETC1_INTEN[(ep.inten & 7).to_u64()]
+    let max_y = std.num.min<u64>(4, h64 - by * 4)
+    let max_x = std.num.min<u64>(4, w64 - bx * 4)
+    if is_alpha_slice {
+        let bg = expand_c5(ep.g)
+        let apal: [u8; 4] = [
+            clamp_u8(bg + inten[0]),
+            clamp_u8(bg + inten[1]),
+            clamp_u8(bg + inten[2]),
+            clamp_u8(bg + inten[3]),
+        ]
+        for ty in 0..max_y {
+            let sr = sel_rows[ty]
+            let dst_row = ((by * 4 + ty) * w64 + bx * 4) * 4
+            for tx in 0..max_x {
+                let s = ((sr >> (tx * 2).to_u8()) & 3).to_u64()
+                out_rgba[dst_row + tx * 4 + 3] = apal[s]
+            }
+        }
+    } else if !has_alpha {
+        let br = expand_c5(ep.r)
+        let bg = expand_c5(ep.g)
+        let bb = expand_c5(ep.b)
+        let pal: [u32; 4] = [
+            clamp_u8(br + inten[0]).to_u32() | (clamp_u8(bg + inten[0]).to_u32() << 8) | (clamp_u8(bb + inten[0]).to_u32() << 16) | 0xFF000000,
+            clamp_u8(br + inten[1]).to_u32() | (clamp_u8(bg + inten[1]).to_u32() << 8) | (clamp_u8(bb + inten[1]).to_u32() << 16) | 0xFF000000,
+            clamp_u8(br + inten[2]).to_u32() | (clamp_u8(bg + inten[2]).to_u32() << 8) | (clamp_u8(bb + inten[2]).to_u32() << 16) | 0xFF000000,
+            clamp_u8(br + inten[3]).to_u32() | (clamp_u8(bg + inten[3]).to_u32() << 8) | (clamp_u8(bb + inten[3]).to_u32() << 16) | 0xFF000000,
+        ]
+        for ty in 0..max_y {
+            let sr = sel_rows[ty]
+            let dst_row = ((by * 4 + ty) * w64 + bx * 4) * 4
+            for tx in 0..max_x {
+                let s = ((sr >> (tx * 2).to_u8()) & 3).to_u64()
+                std.bytes.store_u32_le_slice(mut out_rgba, dst_row + tx * 4, pal[s])
+            }
+        }
+    } else {
+        let br = expand_c5(ep.r)
+        let bg = expand_c5(ep.g)
+        let bb = expand_c5(ep.b)
+        let rpal: [u8; 4] = [clamp_u8(br + inten[0]), clamp_u8(br + inten[1]), clamp_u8(br + inten[2]), clamp_u8(br + inten[3])]
+        let gpal: [u8; 4] = [clamp_u8(bg + inten[0]), clamp_u8(bg + inten[1]), clamp_u8(bg + inten[2]), clamp_u8(bg + inten[3])]
+        let bpal: [u8; 4] = [clamp_u8(bb + inten[0]), clamp_u8(bb + inten[1]), clamp_u8(bb + inten[2]), clamp_u8(bb + inten[3])]
+        for ty in 0..max_y {
+            let sr = sel_rows[ty]
+            let dst_row = ((by * 4 + ty) * w64 + bx * 4) * 4
+            for tx in 0..max_x {
+                let s = ((sr >> (tx * 2).to_u8()) & 3).to_u64()
+                let p = dst_row + tx * 4
+                out_rgba[p] = rpal[s]
+                out_rgba[p + 1] = gpal[s]
+                out_rgba[p + 2] = bpal[s]
+            }
+        }
+    }
+}
+
+@overflow(wrap)
 priv fn transcode_etc1s_slice(
     slice: [u8],
     endpoints: [Etc1sEndpoint],
@@ -577,49 +679,11 @@ priv fn transcode_etc1s_slice(
             if sel_idx >= sel_count { fail Error.new("ETC1S selector index OOB") }
 
             // Decode 4x4 block directly into output RGBA8 buffer
-            let ep = endpoints[ep_idx.to_u64()]
-            let sel_rows = selectors[sel_idx.to_u64()]
-            let inten = ETC1_INTEN[ep.inten.to_u64()]
-            let max_y = std.num.min<u64>(4, h64 - by * 4)
-            let max_x = std.num.min<u64>(4, w64 - bx * 4)
-            if is_alpha_slice {
-                let bg = expand_c5(ep.g)
-                let apal: [u8; 4] = [
-                    clamp_u8(bg + inten[0]),
-                    clamp_u8(bg + inten[1]),
-                    clamp_u8(bg + inten[2]),
-                    clamp_u8(bg + inten[3]),
-                ]
-                for ty in 0..max_y {
-                    let sr = sel_rows[ty]
-                    let dst_row = ((by * 4 + ty) * w64 + bx * 4) * 4
-                    for tx in 0..max_x {
-                        let s = ((sr >> (tx * 2).to_u8()) & 3).to_u64()
-                        out_rgba[dst_row + tx * 4 + 3] = apal[s]
-                    }
-                }
-            } else {
-                let br = expand_c5(ep.r)
-                let bg = expand_c5(ep.g)
-                let bb = expand_c5(ep.b)
-                let rpal: [u8; 4] = [clamp_u8(br + inten[0]), clamp_u8(br + inten[1]), clamp_u8(br + inten[2]), clamp_u8(br + inten[3])]
-                let gpal: [u8; 4] = [clamp_u8(bg + inten[0]), clamp_u8(bg + inten[1]), clamp_u8(bg + inten[2]), clamp_u8(bg + inten[3])]
-                let bpal: [u8; 4] = [clamp_u8(bb + inten[0]), clamp_u8(bb + inten[1]), clamp_u8(bb + inten[2]), clamp_u8(bb + inten[3])]
-                for ty in 0..max_y {
-                    let sr = sel_rows[ty]
-                    let dst_row = ((by * 4 + ty) * w64 + bx * 4) * 4
-                    for tx in 0..max_x {
-                        let s = ((sr >> (tx * 2).to_u8()) & 3).to_u64()
-                        let p = dst_row + tx * 4
-                        out_rgba[p] = rpal[s]
-                        out_rgba[p + 1] = gpal[s]
-                        out_rgba[p + 2] = bpal[s]
-                        if !has_alpha {
-                            out_rgba[p + 3] = 255
-                        }
-                    }
-                }
-            }
+            decode_etc1s_block_into(
+                endpoints[ep_idx.to_u64()],
+                selectors[sel_idx.to_u64()],
+                w64, h64, bx, by, has_alpha, is_alpha_slice, mut out_rgba,
+            )
         }
     }
     if ep_pred_rep != 0 {

@@ -1,0 +1,83 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+  schedule:
+    - cron: "30 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_TARBALL_URL: "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz"
+  BLOOD_TARBALL_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+          key: blood-v${{ env.BLOOD_VERSION }}-linux-x86_64-${{ env.BLOOD_TARBALL_SHA256 }}
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/upstreams
+          key: ktx-upstreams-${{ runner.os }}-${{ hashFiles('conformance/pinned-commits.json') }}
+
+      - name: Install Blood and build tools
+        run: |
+          set -euo pipefail
+          TOOLCHAIN_DIR="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          if [ ! -x "$TOOLCHAIN_DIR/blood" ]; then
+            mkdir -p "$TOOLCHAIN_DIR"
+            TARBALL="$RUNNER_TEMP/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            curl -fsSL "$BLOOD_TARBALL_URL" -o "$TARBALL"
+            echo "$BLOOD_TARBALL_SHA256  $TARBALL" | sha256sum -c -
+            tar -xzf "$TARBALL" -C "$TOOLCHAIN_DIR"
+            rm -f "$TARBALL"
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn ../default/blood "$HOME/.blood/bin/blood"
+          ln -sfn ../default/blood-dev "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          if ! command -v wasm-ld >/dev/null 2>&1 || (! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential lld clang
+          fi
+
+      - name: Run warm blood-bench-v1 suite
+        run: |
+          python3 bench/run.py \
+            --fetch \
+            --cache-dir "$RUNNER_TEMP/upstreams" \
+            --report bench-report.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bench-report
+          path: bench-report.json
+          if-no-files-found: error

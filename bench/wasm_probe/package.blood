@@ -1,0 +1,11 @@
+Package {
+    name: "wasm_bench"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "ktx" }
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: ["ktx_bench_decode", "ktx_bench_decode_sha256"]
+    }
+}

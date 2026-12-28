@@ -1,0 +1,353 @@
+namespace ktx
+
+// Self-contained synthetic benchmarks for `blood bench`.
+// Measures real UASTC (mixed mode 18 interpolated + mode 8 solid) and ETC1S
+// (multi-endpoint, multi-selector, MTF-history) throughput on 256x256 textures.
+
+priv const BENCH_W: u32 = 256
+priv const BENCH_H: u32 = 256
+priv const BENCH_BYTES: u64 = 256 * 256 * 4
+
+priv struct BenchBitWriter {
+    buf: Vec<u8>
+    acc: u64
+    bits: u32
+}
+
+priv fn bbw_new() -> BenchBitWriter {
+    BenchBitWriter { buf: [], acc: 0, bits: 0 }
+}
+
+priv fn bbw_put(mut w: BenchBitWriter, val: u64, n: u32) {
+    let mask = if n >= 64 { u64.MAX } else { (1u64 << n.to_u8()) - 1 }
+    w.acc = w.acc | ((val & mask) << w.bits.to_u8())
+    w.bits = w.bits + n
+    while w.bits >= 8 {
+        w.buf.push((w.acc & 0xFF).to_u8())
+        w.acc = w.acc >> 8
+        w.bits = w.bits - 8
+    }
+}
+
+priv fn bbw_finish(move w: BenchBitWriter) -> Vec<u8> {
+    if w.bits > 0 {
+        w.buf.push((w.acc & 0xFF).to_u8())
+    }
+    w.buf
+}
+
+priv fn b_write_const_huff(mut w: BenchBitWriter, target_sym: u64) {
+    let used = target_sym + 1
+    bbw_put(mut w, used, 14)
+    bbw_put(mut w, 19, 5) // covers HUFF_SORTED_CL idx 4 (sym 0) and idx 18 (sym 1)
+    for i in 0..19 {
+        let len: u64 = if i == 4 || i == 18 { 1 } else { 0 }
+        bbw_put(mut w, len, 3)
+    }
+    for s in 0..used {
+        let bit: u64 = if s == target_sym { 1 } else { 0 }
+        bbw_put(mut w, bit, 1)
+    }
+}
+
+priv fn b_write_uniform_huff(mut w: BenchBitWriter, syms: u64, code_bits: u64) {
+    // HUFF_SORTED_CL has 0 at idx 4, 1 at idx 18, 2 at idx 16, 3 at idx 14.
+    let cl_idx: u64 = if code_bits == 1 { 18 } else if code_bits == 2 { 16 } else { 14 }
+    let num_cl: u64 = cl_idx + 1
+    bbw_put(mut w, syms, 14)
+    bbw_put(mut w, num_cl, 5)
+    for i in 0..num_cl {
+        let len: u64 = if i == cl_idx { 1 } else { 0 }
+        bbw_put(mut w, len, 3)
+    }
+    for _ in 0..syms {
+        bbw_put(mut w, 0, 1) // single-symbol cl_tbl (sym = code_bits) uses code 0 (1 bit)
+    }
+}
+
+priv fn b_fnv1a(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    let i: u64 = 0
+    while i + 8 <= bytes.len() {
+        let v = std.bytes.load_u64_le(bytes, i)
+        h = (h ^ v).wrapping_mul(1099511628211)
+        i = i + 8
+    }
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(1099511628211)
+        i = i + 1
+    }
+    h
+}
+
+priv fn b_build_uastc_payload(w: u32, h: u32) -> Vec<u8> {
+    let bw = ((w.to_u64() + 3) / 4)
+    let bh = ((h.to_u64() + 3) / 4)
+    let out = std.bytes.Bytes.with_capacity(bw * bh * 16)
+    for by in 0..bh {
+        for bx in 0..bw {
+            let idx = by * bw + bx
+            if (idx & 3) == 0 {
+                // Mode 8 solid block (code 0x17, 5 bits)
+                let r = (bx * 37 + by * 13) & 255
+                let g = (bx * 17 + by * 53) & 255
+                let b = (bx * 71 + by * 29) & 255
+                let a: u64 = 255
+                let bits: u64 = 0x17 | (r << 5) | (g << 13) | (b << 21) | (a << 29)
+                out.push_u64_le(bits)
+                out.push_u64_le(0)
+            } else {
+                // Mode 18 (code 0x09, 4 bits + 15 hint + 6x5b RGB eps + 4b anchor + 15x5b weights = 128b)
+                let wbits = bbw_new()
+                bbw_put(mut wbits, 0x09, 4)
+                bbw_put(mut wbits, 0, 15) // hints
+                bbw_put(mut wbits, (bx + 3) & 31, 5)
+                bbw_put(mut wbits, (by + 25) & 31, 5)
+                bbw_put(mut wbits, (bx * 3 + 7) & 31, 5)
+                bbw_put(mut wbits, (by * 5 + 19) & 31, 5)
+                bbw_put(mut wbits, (bx + by + 1) & 31, 5)
+                bbw_put(mut wbits, (bx + by + 27) & 31, 5)
+                bbw_put(mut wbits, (idx & 15), 4) // anchor 0 (4 bits)
+                for p in 1..16 {
+                    bbw_put(mut wbits, (idx + p * 3) & 31, 5)
+                }
+                let blk = bbw_finish(move wbits)
+                out.push_bytes(blk.view_of())
+            }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn b_build_uastc_ktx2(w: u32, h: u32, use_zstd: bool) -> Vec<u8> {
+    let raw = b_build_uastc_payload(w, h)
+    let uncomp_len = raw.len()
+    let payload = if use_zstd { std.compress.zstd.compress(raw.view_of()) } else { raw }
+    let sc = if use_zstd { SUPERCOMP_ZSTD } else { SUPERCOMP_NONE }
+    let bp0: u8 = if use_zstd { 0 } else { 16 }
+    let dfd_off: u64 = 80 + 24
+    let data_off = dfd_off + 44
+    let out = std.bytes.Bytes.new()
+    let magic: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+    out.push_bytes(magic)
+    out.push_u32_le(0)
+    out.push_u32_le(1)
+    out.push_u32_le(w)
+    out.push_u32_le(h)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(1)
+    out.push_u32_le(1)
+    out.push_u32_le(sc)
+    out.push_u32_le(dfd_off.to_u32())
+    out.push_u32_le(44)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_u64_le(data_off)
+    out.push_u64_le(payload.len())
+    out.push_u64_le(uncomp_len)
+    out.push_u32_le(44)
+    out.push_u32_le(0)
+    out.push_u16_le(2)
+    out.push_u16_le(40)
+    out.push_byte(COLOR_MODEL_UASTC)
+    out.push_byte(1)
+    out.push_byte(TRANSFER_SRGB)
+    out.push_byte(0)
+    out.push_byte(3)
+    out.push_byte(3)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(bp0)
+    for _ in 0..23 { out.push_byte(0) }
+    out.push_bytes(payload.view_of())
+    out.into_vec()
+}
+
+priv fn b_build_etc1s_slice(num_blocks: u64, seed: u64) -> Vec<u8> {
+    // Matches tables: ep_pred = const(255) (1 bit per 2x2), delta_ep = uniform(4, 2b),
+    // sel = uniform(8, 3b) where 0..3 = direct selector and 4..7 = history hit.
+    let w = bbw_new()
+    for i in 0..num_blocks {
+        let bx = i & 63
+        let by = i >> 6
+        if (bx & 1) == 0 && (by & 1) == 0 {
+            bbw_put(mut w, 0, 1) // single-symbol table assigns code 0 to sym 255
+        }
+        bbw_put(mut w, (i + seed) & 3, 2)
+        if i < 4 || (i & 1) == 0 {
+            bbw_put(mut w, (i + seed) & 3, 3)
+        } else {
+            bbw_put(mut w, 4 + ((i + seed) & 3), 3)
+        }
+    }
+    bbw_finish(move w)
+}
+
+priv fn b_build_etc1s_ktx2(w: u32, h: u32, has_alpha: bool) -> Vec<u8> {
+    // 4 endpoints, 4 raw selectors, 4-slot history (exercises Huffman, deltas, MTF swaps)
+    let ep_w = bbw_new()
+    b_write_uniform_huff(mut ep_w, 4, 2) // m0
+    b_write_uniform_huff(mut ep_w, 4, 2) // m1
+    b_write_uniform_huff(mut ep_w, 4, 2) // m2
+    b_write_uniform_huff(mut ep_w, 4, 2) // mi
+    bbw_put(mut ep_w, 0, 1) // grayscale = false
+    for i in 0..4 {
+        bbw_put(mut ep_w, i & 3, 2)         // di
+        bbw_put(mut ep_w, (i + 1) & 3, 2)   // dr
+        bbw_put(mut ep_w, (i + 2) & 3, 2)   // dg
+        bbw_put(mut ep_w, (i + 3) & 3, 2)   // db
+    }
+    let ep_bytes = bbw_finish(move ep_w)
+
+    let sel_w = bbw_new()
+    bbw_put(mut sel_w, 0, 1) // global = false
+    bbw_put(mut sel_w, 0, 1) // hybrid = false
+    bbw_put(mut sel_w, 1, 1) // raw = true
+    for i in 0..4 {
+        bbw_put(mut sel_w, 0x1B ^ (i * 0x55), 8)
+        bbw_put(mut sel_w, 0xE4 ^ (i * 0x33), 8)
+        bbw_put(mut sel_w, 0x39 ^ (i * 0x66), 8)
+        bbw_put(mut sel_w, 0xC6 ^ (i * 0x11), 8)
+    }
+    let sel_bytes = bbw_finish(move sel_w)
+
+    let tab_w = bbw_new()
+    b_write_const_huff(mut tab_w, 255)   // endpoint_pred_model: sym 255
+    b_write_uniform_huff(mut tab_w, 4, 2) // delta_endpoint_model: 4 syms (2 bits)
+    b_write_uniform_huff(mut tab_w, 8, 3) // selector_model: 4 direct + 4 hist (3 bits)
+    b_write_const_huff(mut tab_w, 0)     // selector_hist_rle_model
+    bbw_put(mut tab_w, 4, 13)            // selector_hist_size = 4
+    let tab_bytes = bbw_finish(move tab_w)
+
+    let num_blocks = ((w.to_u64() + 3) / 4) * ((h.to_u64() + 3) / 4)
+    let rgb_slice = b_build_etc1s_slice(num_blocks, 0)
+    let alpha_slice = if has_alpha { b_build_etc1s_slice(num_blocks, 2) } else { [] }
+    let payload_len = rgb_slice.len() + alpha_slice.len()
+
+    let dfd_len: u32 = if has_alpha { 60 } else { 44 }
+    let dfd_off: u64 = 80 + 24
+    let after_dfd = dfd_off + dfd_len.to_u64()
+    let sgd_pad = (8 - (after_dfd & 7)) & 7
+    let sgd_off = after_dfd + sgd_pad
+    let sgd_len: u64 = 40 + ep_bytes.len() + sel_bytes.len() + tab_bytes.len()
+    let data_off = sgd_off + sgd_len
+
+    let out = std.bytes.Bytes.new()
+    let magic: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+    out.push_bytes(magic)
+    out.push_u32_le(0)
+    out.push_u32_le(1)
+    out.push_u32_le(w)
+    out.push_u32_le(h)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(1)
+    out.push_u32_le(1)
+    out.push_u32_le(SUPERCOMP_BASIS_LZ)
+    out.push_u32_le(dfd_off.to_u32())
+    out.push_u32_le(dfd_len)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u64_le(sgd_off)
+    out.push_u64_le(sgd_len)
+    out.push_u64_le(data_off)
+    out.push_u64_le(payload_len)
+    out.push_u64_le(0)
+    // DFD
+    out.push_u32_le(dfd_len)
+    out.push_u32_le(0)
+    out.push_u16_le(2)
+    out.push_u16_le((dfd_len - 4).to_u16())
+    out.push_byte(COLOR_MODEL_ETC1S)
+    out.push_byte(1)
+    out.push_byte(TRANSFER_SRGB)
+    out.push_byte(0)
+    out.push_byte(3)
+    out.push_byte(3)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    for _ in 0..7 { out.push_byte(0) }
+    out.push_u16_le(0); out.push_byte(63); out.push_byte(0)
+    for _ in 0..12 { out.push_byte(0) }
+    if has_alpha {
+        out.push_u16_le(64); out.push_byte(63); out.push_byte(15)
+        for _ in 0..12 { out.push_byte(0) }
+    }
+    for _ in 0..sgd_pad { out.push_byte(0) }
+    // SGD
+    out.push_u16_le(4)
+    out.push_u16_le(4)
+    out.push_u32_le(ep_bytes.len().to_u32())
+    out.push_u32_le(sel_bytes.len().to_u32())
+    out.push_u32_le(tab_bytes.len().to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(rgb_slice.len().to_u32())
+    out.push_u32_le(if has_alpha { rgb_slice.len().to_u32() } else { 0 })
+    out.push_u32_le(alpha_slice.len().to_u32())
+    out.push_bytes(ep_bytes.view_of())
+    out.push_bytes(sel_bytes.view_of())
+    out.push_bytes(tab_bytes.view_of())
+    out.push_bytes(rgb_slice.view_of())
+    if has_alpha {
+        out.push_bytes(alpha_slice.view_of())
+    }
+    out.into_vec()
+}
+
+priv fn b_decode_checksum(raw: [u8]) -> u64 {
+    let img = match (try { decode_level(raw, 0, 0, 0, Limits.default())? }) {
+        .Ok(im) => im,
+        .Err(_) => return 0,
+    }
+    b_fnv1a(img.pixels.view_of())
+}
+
+pub fn bench_uastc_none_256(mut b: std.perf.Bencher) -> u64 {
+    let data = b_build_uastc_ktx2(BENCH_W, BENCH_H, false)
+    b.set_bytes_per_iter(BENCH_BYTES)
+    let last: u64 = 0
+    while b.step() {
+        last = b_decode_checksum(data.view_of())
+    }
+    assert last != 0
+    last
+}
+
+pub fn bench_uastc_zstd_256(mut b: std.perf.Bencher) -> u64 {
+    let data = b_build_uastc_ktx2(BENCH_W, BENCH_H, true)
+    b.set_bytes_per_iter(BENCH_BYTES)
+    let last: u64 = 0
+    while b.step() {
+        last = b_decode_checksum(data.view_of())
+    }
+    assert last != 0
+    last
+}
+
+pub fn bench_etc1s_rgb_256(mut b: std.perf.Bencher) -> u64 {
+    let data = b_build_etc1s_ktx2(BENCH_W, BENCH_H, false)
+    b.set_bytes_per_iter(BENCH_BYTES)
+    let last: u64 = 0
+    while b.step() {
+        last = b_decode_checksum(data.view_of())
+    }
+    assert last != 0
+    last
+}
+
+pub fn bench_etc1s_rgba_256(mut b: std.perf.Bencher) -> u64 {
+    let data = b_build_etc1s_ktx2(BENCH_W, BENCH_H, true)
+    b.set_bytes_per_iter(BENCH_BYTES)
+    let last: u64 = 0
+    while b.step() {
+        last = b_decode_checksum(data.view_of())
+    }
+    assert last != 0
+    last
+}

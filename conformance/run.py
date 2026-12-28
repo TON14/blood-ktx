@@ -12,7 +12,9 @@ import tempfile
 IGNORED_DIRS = {
     ".git",
     ".github",
+    ".blood",
     ".blood-cache",
+    "bench",
     "conformance",
     "target",
     "__pycache__",
@@ -102,7 +104,7 @@ def copy_ktx_sources(repo_root: pathlib.Path, dst: pathlib.Path) -> None:
             full = pathlib.Path(directory) / name
             if full.is_dir() and name in IGNORED_DIRS:
                 ignored.add(name)
-            elif name in IGNORED_FILES or full.suffix in IGNORED_SUFFIXES:
+            elif name in IGNORED_FILES or name.endswith("_bench.blood") or full.suffix in IGNORED_SUFFIXES:
                 ignored.add(name)
         return ignored
 
@@ -155,8 +157,13 @@ def build_blood_oracle(
     )
     shutil.copytree(cli_dir, ws_dir / "cli")
     copy_ktx_sources(repo_root, ws_dir / "ktx")
+    lock_src = repo_root / "package.lock"
+    if lock_src.is_file():
+        shutil.copy2(lock_src, ws_dir / "package.lock")
     out_bin = work_dir / "ktx_oracle_cli"
 
+    print("Fetching locked package dependencies in temp workspace...")
+    run_cmd(["blood", "pkg", "fetch"], cwd=ws_dir)
     print("Building Blood oracle CLI against live repo sources...")
     run_cmd(
         ["blood", "build", "ktx_oracle_cli.main", "--release", "-o", str(out_bin)],
@@ -329,6 +336,7 @@ def main() -> int:
             str(cpp_bin),
             "--blood-cli",
             str(blood_bin),
+            "--verify-none",
             "--report",
             str(verify_json),
         ]

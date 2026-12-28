@@ -13,18 +13,19 @@ priv struct Span {
     end: u64
 }
 
+@inline
 priv fn ld_u16(b: [u8], off: u64) -> u16 {
     std.bytes.load_u16_le(b, off)
 }
 
+@inline
 priv fn ld_u32(b: [u8], off: u64) -> u32 {
     std.bytes.load_u32_le(b, off)
 }
 
+@inline
 priv fn ld_u64(b: [u8], off: u64) -> u64 {
-    let lo = std.bytes.load_u32_le(b, off).to_u64()
-    let hi = std.bytes.load_u32_le(b, off + 4).to_u64()
-    lo | (hi << 32)
+    std.bytes.load_u64_le(b, off)
 }
 
 priv fn check_span(total: u64, off: u64, len: u64) -> bool {
@@ -155,7 +156,7 @@ pub fn parse_header(bytes: [u8], limits: Limits) -> Header fails { Error } {
     if !check_span(bytes.len(), KTX2_HEADER_SIZE, idx_bytes) {
         fail Error.new("KTX2 level index truncated")
     }
-    let spans: Vec<Span> = []
+    let spans: Vec<Span> = Vec.with_capacity<Span>(actual_levels.to_u64() + 3)
     if (dfd_offset % 4) != 0 || dfd_offset.to_u64() < min_data_off || !check_span(bytes.len(), dfd_offset.to_u64(), dfd_length.to_u64()) {
         fail Error.new("KTX2 DFD out of bounds or misaligned")
     }
@@ -281,6 +282,14 @@ pub fn extract_level_bytes(bytes: [u8], hdr: Header, level: u32, limits: Limits)
 /// Decodes one `(level, layer, face)` of a UASTC KTX2 image (supercompression NONE or ZSTD) to RGBA8.
 /// Strictly validates expected level byte size *before* decompressing Zstd to block amplification bombs.
 priv fn decode_uastc_with_header(bytes: [u8], hdr: Header, level: u32, layer: u32, face: u32, limits: Limits) -> Image fails { Error } {
+    let (w, h, off, len, owned, buf) = validate_and_slice_uastc(bytes, hdr, level, layer, face, limits)?
+    if owned {
+        return decode_uastc_image(buf.view_of()[off..(off + len)], w, h)?
+    }
+    decode_uastc_image(bytes[off..(off + len)], w, h)?
+}
+
+priv fn validate_and_slice_uastc(bytes: [u8], hdr: Header, level: u32, layer: u32, face: u32, limits: Limits) -> (u32, u32, u64, u64, bool, Vec<u8>) fails { Error } {
     let dfd = match hdr.dfd {
         .Some(d) => d,
         .None => fail Error.new("KTX2 missing DFD"),
@@ -342,15 +351,14 @@ priv fn decode_uastc_with_header(bytes: [u8], hdr: Header, level: u32, layer: u3
         if li.byte_length != expected_level_bytes || !check_span(bytes.len(), li.byte_offset, expected_level_bytes) {
             fail Error.new("KTX2 uncompressed level byteLength mismatch")
         }
-        let abs_off = li.byte_offset + slice_off
-        return decode_uastc_image(bytes[abs_off..(abs_off + slice_bytes)], w, h)?
+        return (w, h, li.byte_offset + slice_off, slice_bytes, false, [])
     }
     if hdr.supercompression_scheme == SUPERCOMP_ZSTD {
         let level_data = extract_level_bytes(bytes, hdr, level, limits)?
         if !check_span(level_data.len(), slice_off, slice_bytes) {
             fail Error.new("KTX2 UASTC slice out of bounds")
         }
-        return decode_uastc_image(level_data.view_of()[slice_off..(slice_off + slice_bytes)], w, h)?
+        return (w, h, slice_off, slice_bytes, true, level_data)
     }
     fail Error.new("unsupported KTX2 supercompression scheme for UASTC (expected NONE or ZSTD)")
 }
@@ -362,13 +370,43 @@ pub fn decode_uastc_level(bytes: [u8], level: u32, layer: u32, face: u32, limits
     decode_uastc_with_header(bytes, hdr, level, layer, face, limits)?
 }
 
+/// Decodes one `(level, layer, face)` of a UASTC KTX2 image across disjoint 4x4 block rows via `std.tasks.Tasks`.
+pub fn decode_uastc_level_par(bytes: [u8], level: u32, layer: u32, face: u32, limits: Limits) -> Image needs { std.tasks.Tasks } fails { Error } {
+    let hdr = parse_header(bytes, limits)?
+    let (w, h, off, len, owned, buf) = validate_and_slice_uastc(bytes, hdr, level, layer, face, limits)?
+    if owned {
+        return decode_uastc_image_par(buf.view_of()[off..(off + len)], w, h)?
+    }
+    decode_uastc_image_par(bytes[off..(off + len)], w, h)?
+}
+
 /// Decodes one `(level, layer, face)` of a UASTC or ETC1S (BasisLZ) KTX2 image to straight RGBA8.
 pub fn decode_level(bytes: [u8], level: u32, layer: u32, face: u32, limits: Limits) -> Image fails { Error } {
     let hdr = parse_header(bytes, limits)?
     if is_etc1s(hdr) {
         return decode_etc1s_with_header(bytes, hdr, level, layer, face, limits)?
     }
-    decode_uastc_with_header(bytes, hdr, level, layer, face, limits)?
+    if is_uastc(hdr) {
+        return decode_uastc_with_header(bytes, hdr, level, layer, face, limits)?
+    }
+    fail Error.new("unsupported KTX2 color model (expected UASTC or ETC1S)")
+}
+
+/// Decodes one `(level, layer, face)` of a UASTC or ETC1S KTX2 image to straight RGBA8.
+/// UASTC block rows are decoded in parallel via `std.tasks.Tasks`; ETC1S slices decode sequentially.
+pub fn decode_level_par(bytes: [u8], level: u32, layer: u32, face: u32, limits: Limits) -> Image needs { std.tasks.Tasks } fails { Error } {
+    let hdr = parse_header(bytes, limits)?
+    if is_etc1s(hdr) {
+        return decode_etc1s_with_header(bytes, hdr, level, layer, face, limits)?
+    }
+    if is_uastc(hdr) {
+        let (w, h, off, len, owned, buf) = validate_and_slice_uastc(bytes, hdr, level, layer, face, limits)?
+        if owned {
+            return decode_uastc_image_par(buf.view_of()[off..(off + len)], w, h)?
+        }
+        return decode_uastc_image_par(bytes[off..(off + len)], w, h)?
+    }
+    fail Error.new("unsupported KTX2 color model (expected UASTC or ETC1S)")
 }
 
 pub fn decode_rgba8(bytes: [u8], limits: Limits) -> Image fails { Error } {

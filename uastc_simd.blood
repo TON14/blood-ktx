@@ -1,0 +1,60 @@
+// Kernel: UASTC 4x4 single-subset RGBA8 linear interpolation (4x 4-pixel u32x4 direct stores)
+// Reference: astc_interp_scaled scalar loop (Khronos KTX2 / ASTC specification)
+// Test: ktx_tests.blood ("uastc simd" / conformance/run.py 172/172 byte-exact)
+namespace ktx
+
+@inline
+@overflow(wrap)
+priv fn uastc_interp_ch_x4(lv: simd<u32, 4>, hv: simd<u32, 4>, wv: simd<u32, 4>) -> simd<u32, 4> {
+    let c64 = std.simd.u32x4.splat(64)
+    let c32 = std.simd.u32x4.splat(32)
+    let c6 = std.simd.u32x4.splat(6)
+    let c8 = std.simd.u32x4.splat(8)
+    ((lv * (c64 - wv) + hv * wv + c32) >> c6) >> c8
+}
+
+@inline
+@overflow(wrap)
+priv fn uastc_pack_row_x4(
+    lr: simd<u32, 4>, lg: simd<u32, 4>, lb: simd<u32, 4>, la: simd<u32, 4>,
+    hr: simd<u32, 4>, hg: simd<u32, 4>, hb: simd<u32, 4>, ha: simd<u32, 4>,
+    wv: simd<u32, 4>,
+    opaque_alpha: bool,
+) -> simd<u32, 4> {
+    let c8 = std.simd.u32x4.splat(8)
+    let c16 = std.simd.u32x4.splat(16)
+    let c24 = std.simd.u32x4.splat(24)
+    let rv = uastc_interp_ch_x4(lr, hr, wv)
+    let gv = uastc_interp_ch_x4(lg, hg, wv)
+    let bv = uastc_interp_ch_x4(lb, hb, wv)
+    let av = if opaque_alpha { std.simd.u32x4.splat(0xFF000000) } else { uastc_interp_ch_x4(la, ha, wv) << c24 }
+    rv | (gv << c8) | (bv << c16) | av
+}
+
+@overflow(wrap)
+priv fn uastc_write_single_subset_simd(
+    l0: u32, l1: u32, l2: u32, l3: u32,
+    h0: u32, h1: u32, h2: u32, h3: u32,
+    opaque_alpha: bool,
+    w_vals: [u32; 32],
+    mut out_rgba: [u8],
+    dst_off: u64,
+    row_stride: u64,
+) {
+    let lr = std.simd.u32x4.splat(l0)
+    let lg = std.simd.u32x4.splat(l1)
+    let lb = std.simd.u32x4.splat(l2)
+    let la = std.simd.u32x4.splat(l3)
+    let hr = std.simd.u32x4.splat(h0)
+    let hg = std.simd.u32x4.splat(h1)
+    let hb = std.simd.u32x4.splat(h2)
+    let ha = std.simd.u32x4.splat(h3)
+    let r0 = uastc_pack_row_x4(lr, lg, lb, la, hr, hg, hb, ha, std.simd.u32x4.from_array([w_vals[0], w_vals[1], w_vals[2], w_vals[3]]), opaque_alpha)
+    let r1 = uastc_pack_row_x4(lr, lg, lb, la, hr, hg, hb, ha, std.simd.u32x4.from_array([w_vals[4], w_vals[5], w_vals[6], w_vals[7]]), opaque_alpha)
+    let r2 = uastc_pack_row_x4(lr, lg, lb, la, hr, hg, hb, ha, std.simd.u32x4.from_array([w_vals[8], w_vals[9], w_vals[10], w_vals[11]]), opaque_alpha)
+    let r3 = uastc_pack_row_x4(lr, lg, lb, la, hr, hg, hb, ha, std.simd.u32x4.from_array([w_vals[12], w_vals[13], w_vals[14], w_vals[15]]), opaque_alpha)
+    std.simd.u32x4.store(r0, mut out_rgba, dst_off)
+    std.simd.u32x4.store(r1, mut out_rgba, dst_off + row_stride)
+    std.simd.u32x4.store(r2, mut out_rgba, dst_off + row_stride * 2)
+    std.simd.u32x4.store(r3, mut out_rgba, dst_off + row_stride * 3)
+}

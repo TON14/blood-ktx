@@ -55,6 +55,7 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
+          blood pkg fetch
           blood check
           blood lint
           blood test
@@ -73,8 +74,11 @@ jobs:
           printf 'Workspace {\n    members: ["wasm_smoke", "ktx"]\n}\n' > "$WS_DIR/workspace.blood"
           cp -r conformance/wasm_smoke "$WS_DIR/wasm_smoke"
           cp blood-lint.json ./*.blood "$WS_DIR/ktx/"
+          cp package.lock "$WS_DIR/package.lock"
+          rm -f "$WS_DIR/ktx/"*_bench.blood
           (
             cd "$WS_DIR"
+            blood pkg fetch
             blood build wasm_smoke --target wasm32-unknown-unknown --emit cdylib --release --opt z -o "$WASM_OUT"
           )
           python3 conformance/check_wasm_imports.py "$WASM_OUT" --require-export ktx_smoke_probe

@@ -4,16 +4,122 @@ import argparse
 import json
 import os
 import pathlib
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+
+KTX2_MAGIC = b"\xABKTX 20\xBB\r\n\x1A\n"
 
 SUITE_NAMES = {
     0: "ktx2_none",
     1: "ktx2_etc1s_basislz",
     2: "ktx2_uastc_zstd",
 }
+
+
+def build_uastc_none_ktx2(w: int, h: int, raw_blocks: bytes, dfd: bytes) -> bytes:
+    """Wrap raw 4x4 UASTC blocks into a 16-byte-aligned KTX2 (supercompression=0)."""
+    dfd_mut = bytearray(dfd)
+    dfd_mut[20] = 16  # bytesPlane0 = 16 for uncompressed UASTC
+    dfd_off = 80 + 24
+    data_off = (dfd_off + len(dfd_mut) + 15) & ~15
+    pad = data_off - (dfd_off + len(dfd_mut))
+    hdr = bytearray(KTX2_MAGIC)
+    hdr += struct.pack(
+        "<9I4I2Q",
+        0, 1, w, h, 0, 0, 1, 1, 0,
+        dfd_off, len(dfd_mut), 0, 0,
+        0, 0,
+    )
+    lvl = struct.pack("<3Q", data_off, len(raw_blocks), len(raw_blocks))
+    return bytes(hdr) + lvl + bytes(dfd_mut) + (b"\x00" * pad) + raw_blocks
+
+
+def make_synthetic_uastc_none_cases(out_dir: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
+    """Build synthetic NONE UASTC fixtures (mode 8 solid + mode 18 interpolated + edges)."""
+    def solid_block(r: int, g: int, b: int, a: int) -> bytes:
+        bits = 0x17 | (r << 5) | (g << 13) | (b << 21) | (a << 29)
+        return struct.pack("<2Q", bits, 0)
+
+    def mode18_block(seed: int) -> bytes:
+        acc = 0
+        nb = 0
+        def put(val: int, n: int) -> None:
+            nonlocal acc, nb
+            acc |= (val & ((1 << n) - 1)) << nb
+            nb += n
+        put(0x09, 4)
+        put(0, 15)
+        for k in (3, 25, 7, 19, 1, 27):
+            put((seed * 5 + k) & 31, 5)
+        put(seed & 15, 4)
+        for p in range(1, 16):
+            put((seed + p * 3) & 31, 5)
+        assert nb == 128
+        return acc.to_bytes(16, "little")
+
+    dfd = bytearray(44)
+    struct.pack_into("<IIHH", dfd, 0, 44, 0, 2, 40)
+    dfd[12] = 166  # UASTC
+    dfd[13] = 1    # colorPrimaries
+    dfd[14] = 2    # sRGB
+    dfd[16] = 3    # blockDim 4x4x1x1
+    dfd[17] = 3
+    dfd[20] = 16   # bytesPlane0
+    # Sample 0: 128-bit RGBA at bitOffset 0, bitLength 127
+    struct.pack_into("<HBB", dfd, 28, 0, 127, 0)
+
+    cases: list[tuple[pathlib.Path, str]] = []
+    for name, w, h in (("synth_5x3_none.ktx2", 5, 3), ("synth_13x9_none.ktx2", 13, 9), ("synth_16x16_none.ktx2", 16, 16)):
+        bw = (w + 3) // 4
+        bh = (h + 3) // 4
+        buf = bytearray()
+        for idx in range(bw * bh):
+            if idx % 3 == 0:
+                buf += solid_block((idx * 37) & 255, (idx * 73) & 255, (idx * 19) & 255, 255)
+            else:
+                buf += mode18_block(idx + 3)
+        p = out_dir / name
+        p.write_bytes(build_uastc_none_ktx2(w, h, bytes(buf), bytes(dfd)))
+        cases.append((p, f"synthetic/{name}"))
+    return cases
+
+
+def unwrap_uastc_zstd_to_none(
+    src_path: pathlib.Path,
+    level: int,
+    zstd_bin: str,
+    out_path: pathlib.Path,
+) -> bool:
+    """Decompress one UASTC-Zstd mip level into a standalone supercompression=0 KTX2 file."""
+    data = src_path.read_bytes()
+    if len(data) < 80 or data[:12] != KTX2_MAGIC:
+        return False
+    _vk, _ts, pw, ph, _pd, _la, _fa, lv, sc = struct.unpack_from("<9I", data, 12)
+    if sc != 2 or level >= max(1, lv):
+        return False
+    dfd_off, dfd_len = struct.unpack_from("<II", data, 48)
+    if dfd_len != 44 or dfd_off + dfd_len > len(data):
+        return False
+    dfd = data[dfd_off : dfd_off + dfd_len]
+    if dfd[12] != 166:
+        return False
+    bo, bl, ul = struct.unpack_from("<3Q", data, 80 + level * 24)
+    if bo + bl > len(data):
+        return False
+    proc = subprocess.run(
+        [zstd_bin, "-d", "-c", "-q"],
+        input=data[bo : bo + bl],
+        capture_output=True,
+    )
+    if proc.returncode != 0 or len(proc.stdout) != ul:
+        return False
+    w = max(1, pw >> level)
+    h = max(1, ph >> level)
+    out_path.write_bytes(build_uastc_none_ktx2(w, h, proc.stdout, dfd))
+    return True
 
 
 def byte_diff_stats(expected: bytes, actual: bytes) -> tuple[int, int]:
@@ -100,6 +206,11 @@ def main() -> int:
         metavar="NAME=FILES:LEVELS",
         help="Optional exact expected suite file and level counts (may be repeated)",
     )
+    parser.add_argument(
+        "--verify-none",
+        action="store_true",
+        help="Also verify supercompressionScheme=0 (NONE) differential vectors (unwrapped real UASTC via zstd CLI + synthetic edge fixtures)",
+    )
     args = parser.parse_args()
 
     expected_suites: dict[str, tuple[int, int]] = {}
@@ -160,88 +271,122 @@ def main() -> int:
         failures.append(f"UNSUPPORTED {item}")
 
     with tempfile.TemporaryDirectory() as tmp:
+        def compare_pair(sc: int, ktx_path: pathlib.Path, lvl: int, label: str, bucket: dict) -> None:
+            c_out = os.path.join(tmp, "c.bin")
+            b_out = os.path.join(tmp, "b.bin")
+            pathlib.Path(c_out).unlink(missing_ok=True)
+            pathlib.Path(b_out).unlink(missing_ok=True)
+            rc_c = subprocess.run(
+                [str(cpp_cli), str(ktx_path), c_out, str(lvl)],
+                capture_output=True,
+                text=True,
+            )
+            rc_b = subprocess.run(
+                [str(blood_cli), str(ktx_path), b_out, str(lvl)],
+                capture_output=True,
+                text=True,
+            )
+            bucket["total"] += 1
+
+            if rc_c.returncode != 0 or rc_b.returncode != 0:
+                bucket["failed"] += 1
+                if rc_c.returncode != 0 and rc_b.returncode == 0:
+                    bucket["false_accepts"] += 1
+                msg = (
+                    f"FAIL [sc={sc}] {label} L{lvl}: "
+                    f"cpp={rc_c.returncode} (out={rc_c.stdout.strip()} err={rc_c.stderr.strip()}) "
+                    f"blood={rc_b.returncode} (out={rc_b.stdout.strip()} err={rc_b.stderr.strip()})"
+                )
+                failures.append(msg)
+                print(f"  {msg}")
+                return
+
+            if not pathlib.Path(c_out).is_file() or not pathlib.Path(b_out).is_file():
+                bucket["failed"] += 1
+                msg = f"FAIL [sc={sc}] {label} L{lvl}: missing output file"
+                failures.append(msg)
+                print(f"  {msg}")
+                return
+
+            cb = pathlib.Path(c_out).read_bytes()
+            bb = pathlib.Path(b_out).read_bytes()
+            if len(cb) < 12 or len(bb) < 8:
+                bucket["failed"] += 1
+                msg = f"FAIL [sc={sc}] {label} L{lvl}: truncated output (cpp={len(cb)}B blood={len(bb)}B)"
+                failures.append(msg)
+                print(f"  {msg}")
+                return
+
+            cw, ch, _fmt = struct.unpack_from("<III", cb, 0)
+            bw, bh = struct.unpack_from("<II", bb, 0)
+            cp = cb[12:]
+            bp = bb[8:]
+            expected_len = cw * ch * 4
+            if (
+                expected_len > 0
+                and (cw, ch) == (bw, bh)
+                and len(cp) == expected_len
+                and len(bp) == expected_len
+                and cp == bp
+            ):
+                bucket["passed"] += 1
+            else:
+                bucket["failed"] += 1
+                n_diff, max_d = byte_diff_stats(cp, bp)
+                msg = (
+                    f"DIFF [sc={sc}] {label} L{lvl} ({cw}x{ch} vs {bw}x{bh}): "
+                    f"bytes={len(cp)}/{expected_len} vs {len(bp)}, "
+                    f"diff_bytes={n_diff}, max_delta={max_d}"
+                )
+                failures.append(msg)
+                print(f"  {msg}")
+
         for path, _pw, _ph, lv, sc in files:
             check_levels = [0]
             if lv > 1:
                 check_levels.append(lv - 1)
             if lv > 3:
                 check_levels.append(lv // 2)
-            rel = path.relative_to(samples_dir)
+            rel = str(path.relative_to(samples_dir))
             for lvl in check_levels:
-                c_out = os.path.join(tmp, "c.bin")
-                b_out = os.path.join(tmp, "b.bin")
-                pathlib.Path(c_out).unlink(missing_ok=True)
-                pathlib.Path(b_out).unlink(missing_ok=True)
-                rc_c = subprocess.run(
-                    [str(cpp_cli), str(path), c_out, str(lvl)],
-                    capture_output=True,
-                    text=True,
-                )
-                rc_b = subprocess.run(
-                    [str(blood_cli), str(path), b_out, str(lvl)],
-                    capture_output=True,
-                    text=True,
-                )
-                bucket = stats[sc]
-                bucket["total"] += 1
+                compare_pair(sc, path, lvl, rel, stats[sc])
 
-                if rc_c.returncode != 0 or rc_b.returncode != 0:
-                    bucket["failed"] += 1
-                    if rc_c.returncode != 0 and rc_b.returncode == 0:
-                        bucket["false_accepts"] += 1
-                    msg = (
-                        f"FAIL [sc={sc}] {rel} L{lvl}: "
-                        f"cpp={rc_c.returncode} (out={rc_c.stdout.strip()} err={rc_c.stderr.strip()}) "
-                        f"blood={rc_b.returncode} (out={rc_b.stdout.strip()} err={rc_b.stderr.strip()})"
-                    )
-                    failures.append(msg)
-                    print(f"  {msg}")
-                    continue
-
-                if not pathlib.Path(c_out).is_file() or not pathlib.Path(b_out).is_file():
-                    bucket["failed"] += 1
-                    msg = f"FAIL [sc={sc}] {rel} L{lvl}: missing output file"
-                    failures.append(msg)
-                    print(f"  {msg}")
-                    continue
-
-                cb = pathlib.Path(c_out).read_bytes()
-                bb = pathlib.Path(b_out).read_bytes()
-                if len(cb) < 12 or len(bb) < 8:
-                    bucket["failed"] += 1
-                    msg = f"FAIL [sc={sc}] {rel} L{lvl}: truncated output (cpp={len(cb)}B blood={len(bb)}B)"
-                    failures.append(msg)
-                    print(f"  {msg}")
-                    continue
-
-                cw, ch, _fmt = struct.unpack_from("<III", cb, 0)
-                bw, bh = struct.unpack_from("<II", bb, 0)
-                cp = cb[12:]
-                bp = bb[8:]
-                expected_len = cw * ch * 4
-                if (
-                    expected_len > 0
-                    and (cw, ch) == (bw, bh)
-                    and len(cp) == expected_len
-                    and len(bp) == expected_len
-                    and cp == bp
-                ):
-                    bucket["passed"] += 1
-                else:
-                    bucket["failed"] += 1
-                    n_diff, max_d = byte_diff_stats(cp, bp)
-                    msg = (
-                        f"DIFF [sc={sc}] {rel} L{lvl} ({cw}x{ch} vs {bw}x{bh}): "
-                        f"bytes={len(cp)}/{expected_len} vs {len(bp)}, "
-                        f"diff_bytes={n_diff}, max_delta={max_d}"
-                    )
-                    failures.append(msg)
-                    print(f"  {msg}")
+        none_extra_files = 0
+        if args.verify_none:
+            none_dir = pathlib.Path(tmp) / "none_ktx2"
+            none_dir.mkdir(parents=True, exist_ok=True)
+            zstd_bin = shutil.which("zstd")
+            none_cases: list[tuple[pathlib.Path, str]] = make_synthetic_uastc_none_cases(none_dir)
+            if zstd_bin:
+                idx = 0
+                for path, _pw, _ph, lv, sc in files:
+                    if sc != 2:
+                        continue
+                    check_levels = [0]
+                    if lv > 1:
+                        check_levels.append(lv - 1)
+                    if lv > 3:
+                        check_levels.append(lv // 2)
+                    rel = str(path.relative_to(samples_dir))
+                    for lvl in check_levels:
+                        out_p = none_dir / f"unwrap_{idx}.ktx2"
+                        idx += 1
+                        if unwrap_uastc_zstd_to_none(path, lvl, zstd_bin, out_p):
+                            none_cases.append((out_p, f"{rel}@L{lvl}"))
+                        else:
+                            stats[0]["total"] += 1
+                            stats[0]["failed"] += 1
+                            failures.append(f"FAIL [sc=0] unwrap failed for {rel} L{lvl}")
+            else:
+                print("note: zstd CLI not found; running synthetic NONE vectors only")
+            none_extra_files = len(none_cases)
+            for np, label in none_cases:
+                compare_pair(0, np, 0, label, stats[0])
 
     suites = []
     for sc in (2, 1, 0):
-        n_files = counts_by_sc[sc]
-        if n_files == 0:
+        n_files = counts_by_sc[sc] if sc != 0 else (counts_by_sc[0] + none_extra_files)
+        if n_files == 0 and stats[sc]["total"] == 0:
             continue
         bucket = stats[sc]
         suites.append(
@@ -257,6 +402,7 @@ def main() -> int:
             }
         )
 
+    corpus_levels = stats[1]["total"] + stats[2]["total"] + (0 if args.verify_none else stats[0]["total"])
     total_levels = sum(s["total"] for s in stats.values())
     total_passed = sum(s["passed"] for s in stats.values())
     total_failed = sum(s["failed"] for s in stats.values())
@@ -266,13 +412,15 @@ def main() -> int:
         failures.append("EMPTY: found 0 supported .ktx2 files")
     if total_levels == 0:
         failures.append("EMPTY: checked 0 mip levels")
+    if args.verify_none and stats[0]["total"] == 0:
+        failures.append("EMPTY: --verify-none checked 0 NONE cases")
     if args.expected_files is not None and len(files) != args.expected_files:
         failures.append(
             f"COUNT: expected {args.expected_files} supported .ktx2 files, found {len(files)}"
         )
-    if args.expected_levels is not None and total_levels != args.expected_levels:
+    if args.expected_levels is not None and corpus_levels != args.expected_levels:
         failures.append(
-            f"COUNT: expected {args.expected_levels} mip levels, checked {total_levels}"
+            f"COUNT: expected {args.expected_levels} mip levels, checked {corpus_levels}"
         )
     suite_map = {s["name"]: s for s in suites}
     count_mismatch = False
@@ -290,11 +438,12 @@ def main() -> int:
     overall_ok = (
         len(files) > 0
         and total_levels > 0
+        and (not args.verify_none or stats[0]["total"] > 0)
         and total_failed == 0
         and total_false_accepts == 0
         and len(unsupported) == 0
         and (args.expected_files is None or len(files) == args.expected_files)
-        and (args.expected_levels is None or total_levels == args.expected_levels)
+        and (args.expected_levels is None or corpus_levels == args.expected_levels)
         and not count_mismatch
     )
 

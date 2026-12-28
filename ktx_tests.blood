@@ -463,3 +463,222 @@ test "header structural regressions: overlaps, typeSize, pixelDepth, max_mips, N
     std.bytes.store_u32_le_slice(mut v_ov, 80, 104)
     assert (try { parse_header(ov.view_of(), Limits.default())? }).is_err()
 }
+
+priv fn make_mode18_block(seed: u64) -> Vec<u8> {
+    let s = seed & 0xFFFF
+    let w = bw_new()
+    bw_put(mut w, 0x09, 4)
+    bw_put(mut w, 0, 15)
+    bw_put(mut w, (s + 3) & 31, 5)
+    bw_put(mut w, (s * 3 + 25) & 31, 5)
+    bw_put(mut w, (s * 5 + 7) & 31, 5)
+    bw_put(mut w, (s * 7 + 19) & 31, 5)
+    bw_put(mut w, (s * 11 + 1) & 31, 5)
+    bw_put(mut w, (s * 13 + 27) & 31, 5)
+    bw_put(mut w, s & 15, 4)
+    for p in 1..16 {
+        bw_put(mut w, (s + p * 3) & 31, 5)
+    }
+    bw_finish(move w)
+}
+
+test "multi-layer array slicing (layers > 1 and layers * faces)" {
+    // Array texture: layers=3, faces=1
+    let arr_payload = std.bytes.Bytes.new()
+    arr_payload.push_bytes(make_solid_block(11, 0, 0, 255).view_of())
+    arr_payload.push_bytes(make_solid_block(0, 22, 0, 255).view_of())
+    arr_payload.push_bytes(make_solid_block(0, 0, 33, 255).view_of())
+    let arr = build_uastc_ktx2(4, 4, SUPERCOMP_NONE, 16, TRANSFER_LINEAR, arr_payload.into_vec(), 48, 3, 1)
+    let l0 = decode_uastc_level(arr.view_of(), 0, 0, 0, Limits.default())?
+    let l1 = decode_uastc_level(arr.view_of(), 0, 1, 0, Limits.default())?
+    let l2 = decode_uastc_level(arr.view_of(), 0, 2, 0, Limits.default())?
+    assert l0.pixels[0] == 11 && l1.pixels[1] == 22 && l2.pixels[2] == 33
+    assert (try { decode_uastc_level(arr.view_of(), 0, 3, 0, Limits.default())? }).is_err()
+
+    // Cubemap array: layers=2, faces=6 (12 slices total; slice = layer * 6 + face)
+    let ca_payload = std.bytes.Bytes.new()
+    for s in 0..12 {
+        ca_payload.push_bytes(make_solid_block((s * 17).to_u8(), (s * 9).to_u8(), (s * 5).to_u8(), 255).view_of())
+    }
+    let ca = build_uastc_ktx2(4, 4, SUPERCOMP_NONE, 16, TRANSFER_SRGB, ca_payload.into_vec(), 192, 2, 6)
+    let s13 = decode_level(ca.view_of(), 0, 1, 3, Limits.default())? // index 9
+    assert s13.pixels[0] == 153 && s13.pixels[1] == 81 && s13.pixels[2] == 45
+    let s13_par = provide { std.tasks.PoolTasks } {
+        decode_level_par(ca.view_of(), 0, 1, 3, Limits.default())?
+    }
+    assert s13_par.pixels == s13.pixels
+    assert (try { decode_uastc_level(ca.view_of(), 0, 2, 0, Limits.default())? }).is_err()
+}
+
+test "parallel decode equals sequential across UASTC NONE/Zstd, edges, ETC1S, and errors" {
+    let lim = Limits.default()
+    // 64x64 (16 block rows, mixed solid mode 8 + interpolated mode 18)
+    let raw = std.bytes.Bytes.new()
+    for i in 0..256 {
+        if (i & 3) == 0 {
+            raw.push_bytes(make_solid_block((i * 7).to_u8(), (i * 13).to_u8(), (i * 19).to_u8(), 255).view_of())
+        } else {
+            raw.push_bytes(make_mode18_block(i).view_of())
+        }
+    }
+    let raw_v = raw.into_vec()
+    let none_ktx = build_uastc_ktx2(64, 64, SUPERCOMP_NONE, 16, TRANSFER_SRGB, raw_v.clone(), raw_v.len(), 0, 1)
+    let seq_n = decode_uastc_level(none_ktx.view_of(), 0, 0, 0, lim)?
+    let par_n = provide { std.tasks.PoolTasks } {
+        decode_uastc_level_par(none_ktx.view_of(), 0, 0, 0, lim)?
+    }
+    assert par_n.w == seq_n.w && par_n.h == seq_n.h && par_n.pixels == seq_n.pixels
+
+    let z_payload = std.compress.zstd.compress(raw_v.view_of())
+    let z_ktx = build_uastc_ktx2(64, 64, SUPERCOMP_ZSTD, 0, TRANSFER_LINEAR, move z_payload, raw_v.len(), 0, 1)
+    let seq_z = decode_level(z_ktx.view_of(), 0, 0, 0, lim)?
+    let par_z = provide { std.tasks.PoolTasks } {
+        decode_level_par(z_ktx.view_of(), 0, 0, 0, lim)?
+    }
+    assert par_z.pixels == seq_z.pixels && seq_z.pixels == seq_n.pixels
+
+    // Non-multiple-of-4 multi-row edge image (13x9 -> 4x3 blocks)
+    let edge = std.bytes.Bytes.new()
+    for i in 0..12 {
+        edge.push_bytes(make_mode18_block(i + 5).view_of())
+    }
+    let edge_v = edge.into_vec()
+    let edge_ktx = build_uastc_ktx2(13, 9, SUPERCOMP_NONE, 16, TRANSFER_SRGB, edge_v.clone(), edge_v.len(), 0, 1)
+    let seq_e = decode_uastc_level(edge_ktx.view_of(), 0, 0, 0, lim)?
+    let par_e = provide { std.tasks.PoolTasks } {
+        decode_uastc_level_par(edge_ktx.view_of(), 0, 0, 0, lim)?
+    }
+    assert par_e.pixels == seq_e.pixels
+
+    // ETC1S fallback via decode_level_par matches decode_level byte-for-byte
+    let empty_kvd: [u8; 0] = []
+    let etc_rgba = build_etc1s_ktx2(4, 4, true, 0, empty_kvd, 0, 0)
+    let seq_etc = decode_level(etc_rgba.view_of(), 0, 0, 0, lim)?
+    let par_etc = provide { std.tasks.PoolTasks } {
+        decode_level_par(etc_rgba.view_of(), 0, 0, 0, lim)?
+    }
+    assert par_etc.pixels == seq_etc.pixels
+
+    // Error propagation: corrupt mode 19 block in row by=5
+    let bad_raw = raw_v.clone()
+    bad_raw[5 * 16 * 16] = 0x45
+    let bad_ktx = build_uastc_ktx2(64, 64, SUPERCOMP_NONE, 16, TRANSFER_SRGB, move bad_raw, raw_v.len(), 0, 1)
+    let par_err = provide { std.tasks.PoolTasks } {
+        try { decode_uastc_level_par(bad_ktx.view_of(), 0, 0, 0, lim)? }
+    }
+    assert par_err.is_err()
+}
+
+test "uastc single-subset simd matches scalar astc_interp_scaled bit-for-bit" {
+    let blk = make_mode18_block(17)
+    let simd_out: [u8; 64] = [0u8; 64]
+    decode_uastc_block(blk.view_of(), mut simd_out)?
+    // Cross-check endpoints/weights via scalar astc_interp_scaled
+    let bits = Bits128 {
+        lo: std.bytes.load_u64_le(blk.view_of(), 0),
+        hi: std.bytes.load_u64_le(blk.view_of(), 8),
+    }
+    let ofs: u32 = 19
+    let r0 = unquant_endpoint(b128_take(bits, mut ofs, 5), 11)
+    let r1 = unquant_endpoint(b128_take(bits, mut ofs, 5), 11)
+    let g0 = unquant_endpoint(b128_take(bits, mut ofs, 5), 11)
+    let g1 = unquant_endpoint(b128_take(bits, mut ofs, 5), 11)
+    let b0 = unquant_endpoint(b128_take(bits, mut ofs, 5), 11)
+    let b1 = unquant_endpoint(b128_take(bits, mut ofs, 5), 11)
+    let w0 = WEIGHTS_5[b128_take(bits, mut ofs, 4).to_u64()]
+    assert simd_out[0] == astc_interp_scaled((r0 << 8) | r0, (r1 << 8) | r1, w0).to_u8()
+    assert simd_out[1] == astc_interp_scaled((g0 << 8) | g0, (g1 << 8) | g1, w0).to_u8()
+    assert simd_out[2] == astc_interp_scaled((b0 << 8) | b0, (b1 << 8) | b1, w0).to_u8()
+    assert simd_out[3] == 255
+    for i in 1..16 {
+        let w = WEIGHTS_5[b128_take(bits, mut ofs, 5).to_u64()]
+        assert simd_out[i * 4] == astc_interp_scaled((r0 << 8) | r0, (r1 << 8) | r1, w).to_u8()
+        assert simd_out[i * 4 + 1] == astc_interp_scaled((g0 << 8) | g0, (g1 << 8) | g1, w).to_u8()
+        assert simd_out[i * 4 + 2] == astc_interp_scaled((b0 << 8) | b0, (b1 << 8) | b1, w).to_u8()
+        assert simd_out[i * 4 + 3] == 255
+    }
+    // Check 255 endpoint rounding invariance
+    assert astc_interp_scaled(65535, 65535, 0) == 255
+    assert astc_interp_scaled(65535, 65535, 64) == 255
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budgeted_uastc_block(blk: [u8], mut out: [u8]) fails { Error } {
+    decode_uastc_block(blk, mut out)?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budgeted_etc1s_block(ep: Etc1sEndpoint, sel: [u8; 4], mut out: [u8]) {
+    decode_etc1s_block_into(ep, sel, 4, 4, 0, 0, false, false, mut out)
+}
+
+test "zero-alloc zero-copy single 4x4 block budgets (UASTC and ETC1S)" {
+    let blk = make_mode18_block(9)
+    let out_u: [u8; 64] = [0u8; 64]
+    budgeted_uastc_block(blk.view_of(), mut out_u)?
+    assert out_u[3] == 255
+
+    let out_e: [u8; 64] = [0u8; 64]
+    let ep = Etc1sEndpoint { r: 16, g: 20, b: 12, inten: 2 }
+    let sel: [u8; 4] = [0x1B, 0xE4, 0x39, 0xC6]
+    budgeted_etc1s_block(ep, sel, mut out_e)
+    assert out_e[3] == 255
+}
+
+test "property: mutated KTX2 headers/DFD/payloads never trap" {
+    let seed_uastc = build_uastc_ktx2(8, 8, SUPERCOMP_NONE, 16, TRANSFER_SRGB, std.bytes.Bytes.zeroed(64).into_vec(), 64, 0, 1)
+    let empty_kvd: [u8; 0] = []
+    let seed_etc1s = build_etc1s_ktx2(4, 4, true, 0, empty_kvd, 0, 0)
+    let lim = Limits.default()
+    verify.property(verify.TrialOptions { seed: 2026, trials: 120, name: "ktx_mutated_no_trap" }) { mut t =>
+        let use_etc = t.pick(2) == 1
+        let buf = if use_etc { seed_etc1s.clone() } else { seed_uastc.clone() }
+        let n_mut = t.pick(5) + 1
+        for _ in 0..n_mut {
+            let idx = t.pick(buf.len())
+            let val = t.draw<u8>()
+            buf[idx] = val
+        }
+        let trunc_len = if t.pick(8) == 0 { t.pick(buf.len()) } else { buf.len() }
+        let slice = buf.view_of()[0..trunc_len]
+        match (try { decode_level(slice, 0, 0, 0, lim)? }) {
+            .Ok(img) => {
+                if img.w == 0 || img.h == 0 { return false }
+                let want = img.w.to_u64() * img.h.to_u64() * 4
+                img.pixels.len() == want
+            },
+            .Err(_) => true,
+        }
+    }
+}
+
+test "property: parallel UASTC decode equals sequential on arbitrary sizes and blocks" {
+    let lim = Limits.default()
+    verify.property(verify.TrialOptions { seed: 4242, trials: 32, name: "ktx_par_eq_seq" }) { mut t =>
+        let w = (t.pick(36) + 1).to_u32()
+        let h = (t.pick(36) + 1).to_u32()
+        let bw = (w.to_u64() + 3) / 4
+        let bh = (h.to_u64() + 3) / 4
+        let payload = std.bytes.Bytes.with_capacity(bw * bh * 16)
+        for i in 0..(bw * bh) {
+            if t.pick(2) == 0 {
+                payload.push_bytes(make_solid_block(t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>()).view_of())
+            } else {
+                payload.push_bytes(make_mode18_block(t.draw<u64>() ^ i).view_of())
+            }
+        }
+        let pv = payload.into_vec()
+        let ktx_buf = build_uastc_ktx2(w, h, SUPERCOMP_NONE, 16, TRANSFER_SRGB, pv.clone(), pv.len(), 0, 1)
+        let seq = match (try { decode_uastc_level(ktx_buf.view_of(), 0, 0, 0, lim)? }) {
+            .Ok(im) => im,
+            .Err(_) => return false,
+        }
+        let par = provide { std.tasks.PoolTasks } {
+            match (try { decode_uastc_level_par(ktx_buf.view_of(), 0, 0, 0, lim)? }) {
+                .Ok(im) => im,
+                .Err(_) => return false,
+            }
+        }
+        par.w == seq.w && par.h == seq.h && par.pixels == seq.pixels
+    }
+}

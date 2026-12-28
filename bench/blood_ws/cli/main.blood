@@ -1,0 +1,168 @@
+namespace ktx_bench_cli
+
+priv struct Job {
+    id: str
+    suite: str
+    data: Vec<u8>
+    level: u32
+}
+
+priv fn outln(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { _ => () }
+}
+
+priv fn hex_digest(d: [u8; 32]) -> str {
+    let b = std.bytes.Bytes.with_capacity(64)
+    let digits = "0123456789abcdef"
+    for i in 0..32 {
+        let v = d[i].to_u64()
+        b.push_byte(digits.byte(v >> 4))
+        b.push_byte(digits.byte(v & 15))
+    }
+    match (try { b.to_str()? }) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn median_ns(mut xs: Vec<u64>) -> u64 {
+    if xs.len() == 0 { return 0 }
+    xs.sort()
+    let n = xs.len()
+    if (n & 1) == 1 {
+        xs[n / 2]
+    } else {
+        (xs[n / 2 - 1] + xs[n / 2]) / 2
+    }
+}
+
+priv fn run_one(raw: [u8], level: u32, use_par: bool) -> ktx.Image needs { std.tasks.Tasks } fails { ktx.Error } {
+    if use_par {
+        ktx.decode_level_par(raw, level, 0, 0, ktx.Limits.default())?
+    } else {
+        ktx.decode_level(raw, level, 0, 0, ktx.Limits.default())?
+    }
+}
+
+priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let args = std.os.args()
+    if args.len() < 4 {
+        outln("usage: ktx_bench_cli <seq|par> <manifest.tsv> <warmup> <iters>")
+        return 2
+    }
+    let use_par = args[0] == "par"
+    if !use_par && args[0] != "seq" {
+        outln("mode must be seq or par")
+        return 2
+    }
+    let manifest_text = try { std.sys.Fs.read_text(args[1])? } catch { _ => { outln("read manifest err"); return 1 } }
+    let warmup = try { std.num.parse_u64(args[2])? } catch { _ => { outln("bad warmup"); return 2 } }
+    let iters = try { std.num.parse_u64(args[3])? } catch { _ => { outln("bad iters"); return 2 } }
+    if iters == 0 {
+        outln("iters must be > 0")
+        return 2
+    }
+
+    let jobs: Vec<Job> = []
+    let lines = manifest_text.lines()
+    for line in lines {
+        if line.len() == 0 { continue }
+        let parts = line.split("\t")
+        if parts.len() != 4 {
+            outln("bad manifest line")
+            return 1
+        }
+        let lvl = try { std.num.parse_u64(parts[3])? } catch { _ => { outln("bad level"); return 1 } }
+        let data = try { std.sys.Fs.read(parts[2])? } catch { e => { outln("read asset err: ${e}"); return 1 } }
+        jobs.push(Job { id: parts[0].clone(), suite: parts[1].clone(), data, level: lvl.to_u32() })
+    }
+
+    let hashes: Vec<str> = Vec.with_capacity<str>(jobs.len())
+    let total_bytes: u64 = 0
+    let uastc_bytes: u64 = 0
+    let etc1s_bytes: u64 = 0
+    let w_runs = std.num.max<u64>(1, warmup)
+    for w in 0..w_runs {
+        total_bytes = 0
+        uastc_bytes = 0
+        etc1s_bytes = 0
+        for i in 0..jobs.len() {
+            let job = jobs.get_view(i)
+            match job {
+                .Some(j) => {
+                    let img = try { run_one(j.data.view_of(), j.level, use_par)? } catch { e => {
+                        outln("decode err ${j.id}: ${e.message}")
+                        return 1
+                    }}
+                    let nbytes = img.pixels.len()
+                    total_bytes = total_bytes + nbytes
+                    if j.suite == "ktx2_uastc_zstd" {
+                        uastc_bytes = uastc_bytes + nbytes
+                    } else if j.suite == "ktx2_etc1s_basislz" {
+                        etc1s_bytes = etc1s_bytes + nbytes
+                    }
+                    if w == 0 {
+                        let dig = std.crypto.sha256(img.pixels.view_of())
+                        hashes.push(hex_digest(dig))
+                    }
+                },
+                .None => return 1,
+            }
+        }
+    }
+
+    let total_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let uastc_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let etc1s_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let sink: u64 = 0
+    for _ in 0..iters {
+        let tu: u64 = 0
+        let te: u64 = 0
+        let t0 = std.perf.now_ns()
+        for i in 0..jobs.len() {
+            let job = jobs.get_view(i)
+            match job {
+                .Some(j) => {
+                    let j0 = std.perf.now_ns()
+                    let img = try { run_one(j.data.view_of(), j.level, use_par)? } catch { e => {
+                        outln("decode err ${j.id}: ${e.message}")
+                        return 1
+                    }}
+                    let j1 = std.perf.now_ns()
+                    let dt = j1 - j0
+                    if j.suite == "ktx2_uastc_zstd" {
+                        tu = tu + dt
+                    } else if j.suite == "ktx2_etc1s_basislz" {
+                        te = te + dt
+                    }
+                    if img.pixels.len() > 0 {
+                        sink = sink.wrapping_add(img.pixels[0].to_u64() + img.pixels[img.pixels.len() - 1].to_u64())
+                    }
+                },
+                .None => return 1,
+            }
+        }
+        let t1 = std.perf.now_ns()
+        total_ns.push(t1 - t0)
+        uastc_ns.push(tu)
+        etc1s_ns.push(te)
+    }
+    let _ = sink.black_box()
+    outln("SUMMARY_NS\t${median_ns(mut total_ns)}\t${total_bytes}\t${median_ns(mut uastc_ns)}\t${uastc_bytes}\t${median_ns(mut etc1s_ns)}\t${etc1s_bytes}")
+    for i in 0..jobs.len() {
+        let j = jobs.get_view(i)
+        match j {
+            .Some(jj) => outln("HASH\t${jj.id}\t${hashes[i]}"),
+            .None => (),
+        }
+    }
+    0
+}
+
+pub fn main() {
+    let code = provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } { run() }
+    }
+    if code != 0 { assert false }
+}

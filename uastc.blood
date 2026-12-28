@@ -66,23 +66,54 @@ priv const ANCHORS_7: [[u8; 2]; 19] = [
     [0,4],[0,2],[2,0],[0,7],[8,0],[0,1],[0,3],[0,1],[2,0],[0,1],[0,8],[2,0],[0,1],[0,7],[12,0],[2,0],[9,0],[0,2],[4,0],
 ]
 
-priv fn read_bits(blk: [u8], mut bit_ofs: u32, n: u32) -> u32 fails { Error } {
-    if n == 0 { return 0 }
-    if bit_ofs > 128 || n > 128 - bit_ofs {
-        fail Error.new("UASTC block bitstream overflow")
-    }
-    let val: u32 = 0
-    for k in 0..n {
-        let bp = bit_ofs + k
-        let byte_i = (bp >> 3).to_u64()
-        let bit_i = (bp & 7).to_u8()
-        let bit = ((blk[byte_i] >> bit_i) & 1).to_u32()
-        val = val | (bit << k.to_u8())
-    }
-    bit_ofs = bit_ofs + n
-    val
+@derive(Copy)
+priv struct Bits128 {
+    lo: u64
+    hi: u64
 }
 
+@inline
+@overflow(wrap)
+priv fn b128_read(b: Bits128, mut bit_ofs: u32, n: u32) -> u32 fails { Error } {
+    if n == 0 { return 0 }
+    if n > 32 || bit_ofs > 128 || n > 128 - bit_ofs {
+        fail Error.new("UASTC block bitstream overflow")
+    }
+    let mask: u64 = if n == 32 { 0xFFFFFFFF } else { (1u64 << n.to_u8()) - 1 }
+    let val: u64 = if bit_ofs < 64 {
+        let lo_part = b.lo >> bit_ofs.to_u8()
+        if bit_ofs + n <= 64 {
+            lo_part
+        } else {
+            lo_part | (b.hi << (64 - bit_ofs).to_u8())
+        }
+    } else {
+        b.hi >> (bit_ofs - 64).to_u8()
+    }
+    bit_ofs = bit_ofs + n
+    (val & mask).to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn b128_take(b: Bits128, mut bit_ofs: u32, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    let mask: u64 = if n == 32 { 0xFFFFFFFF } else { (1u64 << n.to_u8()) - 1 }
+    let val: u64 = if bit_ofs < 64 {
+        let lo_part = b.lo >> bit_ofs.to_u8()
+        if bit_ofs + n <= 64 {
+            lo_part
+        } else {
+            lo_part | (b.hi << (64 - bit_ofs).to_u8())
+        }
+    } else {
+        b.hi >> (bit_ofs - 64).to_u8()
+    }
+    bit_ofs = bit_ofs + n
+    (val & mask).to_u32()
+}
+
+@overflow(wrap)
 priv fn unquant_b_param(packed_bits: u32, range: u64) -> (u32, u32) {
     // Returns (B, C) per ASTC spec Table 103
     let bit0 = packed_bits & 1
@@ -116,6 +147,8 @@ priv fn unquant_b_param(packed_bits: u32, range: u64) -> (u32, u32) {
     }
 }
 
+@inline
+@overflow(wrap)
 priv fn unquant_endpoint(packed_val: u32, range: u64) -> u32 {
     let bits = BISE_BITS[range].to_u32()
     let trits = BISE_TRITS[range]
@@ -140,48 +173,46 @@ priv fn unquant_endpoint(packed_val: u32, range: u64) -> u32 {
     (a & 0x80) | (val >> 2)
 }
 
-priv fn astc_interp(l: u32, h: u32, w: u32) -> u8 {
-    let l2 = (l << 8) | l
-    let h2 = (h << 8) | h
-    let k = (l2 * (64 - w) + h2 * w + 32) >> 6
-    (k >> 8).to_u8()
+@inline
+@overflow(wrap)
+priv fn astc_interp_scaled(l2: u32, h2: u32, w: u32) -> u32 {
+    // Keep separate >> 6 then >> 8 to match ASTC spec rounding at 255 ((4194240+32)>>6 = 65535 -> 255).
+    ((l2 * (64 - w) + h2 * w + 32) >> 6) >> 8
 }
 
-priv fn weight_value(weight_bits: u32, idx: u32) -> u32 {
+@inline
+@overflow(wrap)
+priv fn uastc_map_weights_inplace(weight_bits: u32, mut weights: [u32; 32], count: u64) {
     match weight_bits {
-        1 => WEIGHTS_1[idx.to_u64()],
-        2 => WEIGHTS_2[idx.to_u64()],
-        3 => WEIGHTS_3[idx.to_u64()],
-        4 => WEIGHTS_4[idx.to_u64()],
-        5 => WEIGHTS_5[idx.to_u64()],
-        _ => 0,
+        1 => { for i in 0..count { weights[i] = WEIGHTS_1[(weights[i] & 1).to_u64()] } },
+        2 => { for i in 0..count { weights[i] = WEIGHTS_2[(weights[i] & 3).to_u64()] } },
+        3 => { for i in 0..count { weights[i] = WEIGHTS_3[(weights[i] & 7).to_u64()] } },
+        4 => { for i in 0..count { weights[i] = WEIGHTS_4[(weights[i] & 15).to_u64()] } },
+        5 => { for i in 0..count { weights[i] = WEIGHTS_5[(weights[i] & 31).to_u64()] } },
+        _ => (),
     }
 }
 
-/// Decodes one 16-byte UASTC block into 16 RGBA8 pixels (row-major 4x4, 64 bytes).
-pub fn decode_uastc_block(blk: [u8], mut out_rgba: [u8]) fails { Error } {
-    if blk.len() < 16 || out_rgba.len() < 64 {
-        fail Error.new("UASTC block buffer too small")
+@overflow(wrap)
+priv fn decode_uastc_block_at(blk: [u8], mut out_rgba: [u8], dst_off: u64, row_stride: u64) fails { Error } {
+    let bits = Bits128 {
+        lo: std.bytes.load_u64_le(blk, 0),
+        hi: std.bytes.load_u64_le(blk, 8),
     }
-    let mode = HUFF_MODES[(blk[0] & 127).to_u64()].to_u64()
+    let mode = HUFF_MODES[(bits.lo & 127)].to_u64()
     if mode >= 19 {
         fail Error.new("invalid UASTC block mode")
     }
     let bit_ofs = MODE_CODE_BITS[mode].to_u32()
 
-    // Mode 8: solid color
+    // Mode 8: solid color (5 code bits + 32 RGBA bits = 37 <= 128)
     if mode == 8 {
-        let sr = read_bits(blk, mut bit_ofs, 8)?.to_u8()
-        let sg = read_bits(blk, mut bit_ofs, 8)?.to_u8()
-        let sb = read_bits(blk, mut bit_ofs, 8)?.to_u8()
-        let sa = read_bits(blk, mut bit_ofs, 8)?.to_u8()
-        for i in 0..16 {
-            let p = i * 4
-            out_rgba[p] = sr
-            out_rgba[p + 1] = sg
-            out_rgba[p + 2] = sb
-            out_rgba[p + 3] = sa
-        }
+        let rgba = b128_take(bits, mut bit_ofs, 32)
+        let row_vec = std.simd.u32x4.splat(rgba)
+        std.simd.u32x4.store(row_vec, mut out_rgba, dst_off)
+        std.simd.u32x4.store(row_vec, mut out_rgba, dst_off + row_stride)
+        std.simd.u32x4.store(row_vec, mut out_rgba, dst_off + row_stride * 2)
+        std.simd.u32x4.store(row_vec, mut out_rgba, dst_off + row_stride * 3)
         return
     }
 
@@ -190,9 +221,9 @@ pub fn decode_uastc_block(blk: [u8], mut out_rgba: [u8]) fails { Error } {
 
     let common_pattern: u64 = 0
     if mode == 2 || mode == 4 || mode == 7 || mode == 9 || mode == 16 {
-        common_pattern = read_bits(blk, mut bit_ofs, 5)?.to_u64()
+        common_pattern = b128_read(bits, mut bit_ofs, 5)?.to_u64()
     } else if mode == 3 {
-        common_pattern = read_bits(blk, mut bit_ofs, 4)?.to_u64()
+        common_pattern = b128_read(bits, mut bit_ofs, 4)?.to_u64()
     }
     if (mode == 2 || mode == 4 || mode == 9 || mode == 16) && common_pattern >= 30 {
         fail Error.new("invalid UASTC 2-subset partition index")
@@ -206,7 +237,7 @@ pub fn decode_uastc_block(blk: [u8], mut out_rgba: [u8]) fails { Error } {
 
     let ccs: u64 = 0
     if mode == 6 || mode == 11 || mode == 13 {
-        ccs = read_bits(blk, mut bit_ofs, 2)?.to_u64()
+        ccs = b128_read(bits, mut bit_ofs, 2)?.to_u64()
     } else if mode == 17 {
         ccs = 3
     }
@@ -244,7 +275,7 @@ pub fn decode_uastc_block(blk: [u8], mut out_rgba: [u8]) fails { Error } {
                 nb = match rem { 1 => 3, 2 => 5, _ => 7 }
             }
         }
-        tq_vals[i] = read_bits(blk, mut bit_ofs, nb)?
+        tq_vals[i] = b128_read(bits, mut bit_ofs, nb)?
     }
 
     let raw_eps: [u32; 24] = [0u32; 24]
@@ -252,7 +283,7 @@ pub fn decode_uastc_block(blk: [u8], mut out_rgba: [u8]) fails { Error } {
     let accum_rem: u64 = 0
     let next_tq: u64 = 0
     for i in 0..total_values {
-        let v = read_bits(blk, mut bit_ofs, ep_bits)?
+        let v = b128_read(bits, mut bit_ofs, ep_bits)?
         if total_tqs > 0 {
             if accum_rem == 0 {
                 accum = tq_vals[next_tq]
@@ -286,79 +317,165 @@ pub fn decode_uastc_block(blk: [u8], mut out_rgba: [u8]) fails { Error } {
 
     let weights: [u32; 32] = [0u32; 32]
     if total_planes == 2 {
-        weights[0] = read_bits(blk, mut bit_ofs, weight_bits - 1)?
-        weights[1] = read_bits(blk, mut bit_ofs, weight_bits - 1)?
+        let need_w = 2 * (weight_bits - 1) + 30 * weight_bits
+        if bit_ofs > 128 || need_w > 128 - bit_ofs {
+            fail Error.new("UASTC block bitstream overflow")
+        }
+        weights[0] = b128_take(bits, mut bit_ofs, weight_bits - 1)
+        weights[1] = b128_take(bits, mut bit_ofs, weight_bits - 1)
         for i in 2..32 {
-            weights[i] = read_bits(blk, mut bit_ofs, weight_bits)?
+            weights[i] = b128_take(bits, mut bit_ofs, weight_bits)
         }
     } else if total_subsets == 1 {
-        weights[0] = read_bits(blk, mut bit_ofs, weight_bits - 1)?
+        let need_w = (weight_bits - 1) + 15 * weight_bits
+        if bit_ofs > 128 || need_w > 128 - bit_ofs {
+            fail Error.new("UASTC block bitstream overflow")
+        }
+        weights[0] = b128_take(bits, mut bit_ofs, weight_bits - 1)
         for i in 1..16 {
-            weights[i] = read_bits(blk, mut bit_ofs, weight_bits)?
+            weights[i] = b128_take(bits, mut bit_ofs, weight_bits)
         }
     } else {
         for i in 0..16 {
             let nb = if i == a0 || i == a1 || i == a2 { weight_bits - 1 } else { weight_bits }
-            weights[i] = read_bits(blk, mut bit_ofs, nb)?
+            weights[i] = b128_read(bits, mut bit_ofs, nb)?
         }
     }
 
-    // Unquantize endpoints -> [subset][0=low, 1=high][rgba]
-    let eps: [[[u32; 4]; 2]; 3] = [[[255u32; 4]; 2]; 3]
+    // Unquantize endpoints and pre-scale to (e << 8) | e for ASTC interpolation.
+    let eps2: [[[u32; 4]; 2]; 3] = [[[65535u32; 4]; 2]; 3]
     for s in 0..total_subsets {
         if total_comps == 2 {
             let ll = unquant_endpoint(raw_eps[s * 4], ep_range)
             let lh = unquant_endpoint(raw_eps[s * 4 + 1], ep_range)
             let al = unquant_endpoint(raw_eps[s * 4 + 2], ep_range)
             let ah = unquant_endpoint(raw_eps[s * 4 + 3], ep_range)
-            eps[s][0] = [ll, ll, ll, al]
-            eps[s][1] = [lh, lh, lh, ah]
+            let ll2 = (ll << 8) | ll
+            let lh2 = (lh << 8) | lh
+            eps2[s][0] = [ll2, ll2, ll2, (al << 8) | al]
+            eps2[s][1] = [lh2, lh2, lh2, (ah << 8) | ah]
         } else {
             for c in 0..total_comps {
-                eps[s][0][c] = unquant_endpoint(raw_eps[s * total_comps * 2 + c * 2], ep_range)
-                eps[s][1][c] = unquant_endpoint(raw_eps[s * total_comps * 2 + c * 2 + 1], ep_range)
+                let e0 = unquant_endpoint(raw_eps[s * total_comps * 2 + c * 2], ep_range)
+                let e1 = unquant_endpoint(raw_eps[s * total_comps * 2 + c * 2 + 1], ep_range)
+                eps2[s][0][c] = (e0 << 8) | e0
+                eps2[s][1][c] = (e1 << 8) | e1
             }
             for c in total_comps..4 {
-                eps[s][0][c] = 255
-                eps[s][1][c] = 255
+                eps2[s][0][c] = 65535
+                eps2[s][1][c] = 65535
             }
         }
     }
 
-    for i in 0..16 {
-        let p = i * 4
-        if total_planes == 2 {
-            let w0 = weight_value(weight_bits, weights[i * 2])
-            let w1 = weight_value(weight_bits, weights[i * 2 + 1])
-            for c in 0..4 {
-                let w = if c == ccs { w1 } else { w0 }
-                out_rgba[p + c] = astc_interp(eps[0][0][c], eps[0][1][c], w)
+    if total_planes == 2 {
+        uastc_map_weights_inplace(weight_bits, mut weights, 32)
+        let l0 = eps2[0][0][0]
+        let l1 = eps2[0][0][1]
+        let l2 = eps2[0][0][2]
+        let l3 = eps2[0][0][3]
+        let h0 = eps2[0][1][0]
+        let h1 = eps2[0][1][1]
+        let h2 = eps2[0][1][2]
+        let h3 = eps2[0][1][3]
+        for ty in 0..4 {
+            let row_px: [u32; 4] = [0u32; 4]
+            for tx in 0..4 {
+                let i = ty * 4 + tx
+                let w0 = weights[i * 2]
+                let w1 = weights[i * 2 + 1]
+                let r = astc_interp_scaled(l0, h0, if ccs == 0 { w1 } else { w0 })
+                let g = astc_interp_scaled(l1, h1, if ccs == 1 { w1 } else { w0 })
+                let b = astc_interp_scaled(l2, h2, if ccs == 2 { w1 } else { w0 })
+                let a = astc_interp_scaled(l3, h3, if ccs == 3 { w1 } else { w0 })
+                row_px[tx] = r | (g << 8) | (b << 16) | (a << 24)
             }
+            std.simd.u32x4.store(std.simd.u32x4.from_array(row_px), mut out_rgba, dst_off + ty * row_stride)
+        }
+    } else if total_subsets == 1 {
+        uastc_map_weights_inplace(weight_bits, mut weights, 16)
+        uastc_write_single_subset_simd(
+            eps2[0][0][0], eps2[0][0][1], eps2[0][0][2], eps2[0][0][3],
+            eps2[0][1][0], eps2[0][1][1], eps2[0][1][2], eps2[0][1][3],
+            total_comps == 3,
+            weights, mut out_rgba, dst_off, row_stride,
+        )
+    } else {
+        uastc_map_weights_inplace(weight_bits, mut weights, 16)
+        let pat = if total_subsets == 3 {
+            PATTERNS_3[common_pattern]
+        } else if mode == 7 {
+            PATTERNS_7[common_pattern]
         } else {
-            let subset: u64 = if total_subsets == 1 {
-                0
-            } else if total_subsets == 3 {
-                PATTERNS_3[common_pattern][i].to_u64()
-            } else if mode == 7 {
-                PATTERNS_7[common_pattern][i].to_u64()
-            } else {
-                PATTERNS_2[common_pattern][i].to_u64()
+            PATTERNS_2[common_pattern]
+        }
+        for ty in 0..4 {
+            let row_px: [u32; 4] = [0u32; 4]
+            for tx in 0..4 {
+                let i = ty * 4 + tx
+                let subset = pat[i].to_u64()
+                let w = weights[i]
+                let r = astc_interp_scaled(eps2[subset][0][0], eps2[subset][1][0], w)
+                let g = astc_interp_scaled(eps2[subset][0][1], eps2[subset][1][1], w)
+                let b = astc_interp_scaled(eps2[subset][0][2], eps2[subset][1][2], w)
+                let a = astc_interp_scaled(eps2[subset][0][3], eps2[subset][1][3], w)
+                row_px[tx] = r | (g << 8) | (b << 16) | (a << 24)
             }
-            let w = weight_value(weight_bits, weights[i])
-            out_rgba[p] = astc_interp(eps[subset][0][0], eps[subset][1][0], w)
-            out_rgba[p + 1] = astc_interp(eps[subset][0][1], eps[subset][1][1], w)
-            out_rgba[p + 2] = astc_interp(eps[subset][0][2], eps[subset][1][2], w)
-            out_rgba[p + 3] = astc_interp(eps[subset][0][3], eps[subset][1][3], w)
+            std.simd.u32x4.store(std.simd.u32x4.from_array(row_px), mut out_rgba, dst_off + ty * row_stride)
         }
     }
 }
 
-pub fn decode_uastc_image(blocks: [u8], w: u32, h: u32) -> Image fails { Error } {
+/// Decodes one 16-byte UASTC block into 16 RGBA8 pixels (row-major 4x4, 64 bytes).
+pub fn decode_uastc_block(blk: [u8], mut out_rgba: [u8]) fails { Error } {
+    if blk.len() < 16 || out_rgba.len() < 64 {
+        fail Error.new("UASTC block buffer too small")
+    }
+    decode_uastc_block_at(blk, mut out_rgba, 0, 16)?
+}
+
+priv fn decode_uastc_row(
+    blocks: [u8],
+    bw: u64,
+    by: u64,
+    w64: u64,
+    h64: u64,
+    mut row_out: [u8],
+    row_base: u64,
+) fails { Error } {
+    let max_y = std.num.min<u64>(4, h64 - by * 4)
+    let row_stride = w64 * 4
+    let full_y = max_y == 4
+    for bx in 0..bw {
+        let boff = (by * bw + bx) * 16
+        let blk = blocks[boff..(boff + 16)]
+        if full_y && bx * 4 + 4 <= w64 {
+            decode_uastc_block_at(blk, mut row_out, row_base + bx * 16, row_stride)?
+        } else {
+            let tile: [u8; 64] = [0u8; 64]
+            decode_uastc_block_at(blk, mut tile, 0, 16)?
+            let max_x = std.num.min<u64>(4, w64 - bx * 4)
+            for ty in 0..max_y {
+                let dst_row = row_base + ty * row_stride + bx * 16
+                let src_row = ty * 16
+                for tx in 0..max_x {
+                    std.bytes.store_u32_le_slice(
+                        mut row_out,
+                        dst_row + tx * 4,
+                        std.bytes.load_u32_le(tile, src_row + tx * 4),
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_uastc_image_args(blocks_len: u64, w: u32, h: u32) -> (u64, u64, u64) fails { Error } {
     if w == 0 || h == 0 {
         fail Error.new("UASTC image dimensions must be positive")
     }
-    let bw = ((w.to_u64() + 3) / 4)
-    let bh = ((h.to_u64() + 3) / 4)
+    let bw = (w.to_u64() + 3) / 4
+    let bh = (h.to_u64() + 3) / 4
     let need_blocks = match checked_mul(bw, bh) {
         .Some(n) => match checked_mul(n, 16) {
             .Some(b) => b,
@@ -366,7 +483,7 @@ pub fn decode_uastc_image(blocks: [u8], w: u32, h: u32) -> Image fails { Error }
         },
         .None => fail Error.new("UASTC block count overflow"),
     }
-    if blocks.len() < need_blocks {
+    if blocks_len < need_blocks {
         fail Error.new("UASTC image data truncated")
     }
     let pix_bytes = match checked_mul(w.to_u64(), h.to_u64()) {
@@ -376,29 +493,40 @@ pub fn decode_uastc_image(blocks: [u8], w: u32, h: u32) -> Image fails { Error }
         },
         .None => fail Error.new("RGBA output size overflow"),
     }
+    (bw, bh, pix_bytes)
+}
+
+pub fn decode_uastc_image(blocks: [u8], w: u32, h: u32) -> Image fails { Error } {
+    let (bw, bh, pix_bytes) = validate_uastc_image_args(blocks.len(), w, h)?
     let out = std.bytes.Bytes.zeroed(pix_bytes).into_vec()
-    let tile: [u8; 64] = [0u8; 64]
     let w64 = w.to_u64()
     let h64 = h.to_u64()
+    let chunk_bytes = w64 * 16
+    let out_v = out.view_of_mut()
     for by in 0..bh {
-        for bx in 0..bw {
-            let boff = (by * bw + bx) * 16
-            decode_uastc_block(blocks[boff..(boff + 16)], mut tile)?
-            let max_y = std.num.min<u64>(4, h64 - by * 4)
-            let max_x = std.num.min<u64>(4, w64 - bx * 4)
-            for ty in 0..max_y {
-                let dst_row = ((by * 4 + ty) * w64 + bx * 4) * 4
-                let src_row = ty * 16
-                for tx in 0..max_x {
-                    let dp = dst_row + tx * 4
-                    let sp = src_row + tx * 4
-                    out[dp] = tile[sp]
-                    out[dp + 1] = tile[sp + 1]
-                    out[dp + 2] = tile[sp + 2]
-                    out[dp + 3] = tile[sp + 3]
-                }
-            }
+        decode_uastc_row(blocks, bw, by, w64, h64, mut out_v, by * chunk_bytes)?
+    }
+    Image { w, h, pixels: out }
+}
+
+/// Decodes a UASTC block buffer across disjoint 4x4 block rows via `std.tasks.Tasks`.
+pub fn decode_uastc_image_par(blocks: [u8], w: u32, h: u32) -> Image needs { std.tasks.Tasks } fails { Error } {
+    let (bw, _bh, pix_bytes) = validate_uastc_image_args(blocks.len(), w, h)?
+    let out = std.bytes.Bytes.zeroed(pix_bytes).into_vec()
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let chunk_bytes = w64 * 16
+    let err_row = std.sync.Atomic.new<u64>(0)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), chunk_bytes, { by, mut chunk =>
+        let r = try { decode_uastc_row(blocks, bw, by, w64, h64, mut chunk, 0)? }
+        if r.is_err() {
+            let _ = err_row.compare_exchange(0, by + 1, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
         }
+    })
+    let bad = err_row.load(std.sync.Ordering.Acquire)
+    if bad > 0 {
+        let by = bad - 1
+        decode_uastc_row(blocks, bw, by, w64, h64, mut out.view_of_mut(), by * chunk_bytes)?
     }
     Image { w, h, pixels: out }
 }
