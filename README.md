@@ -3,6 +3,7 @@
 [![CI](https://github.com/TON14/blood-ktx/actions/workflows/ci.yml/badge.svg)](https://github.com/TON14/blood-ktx/actions/workflows/ci.yml)
 [![Conformance](https://github.com/TON14/blood-ktx/actions/workflows/conformance.yml/badge.svg)](https://github.com/TON14/blood-ktx/actions/workflows/conformance.yml)
 [![Benchmarks](https://github.com/TON14/blood-ktx/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/TON14/blood-ktx/actions/workflows/benchmarks.yml)
+[![BloodPkg](https://bloodpkg.org/badge/ton14/blood-ktx.svg)](https://bloodpkg.org/pkg/ton14/blood-ktx/)
 
 Pure-Blood, zero-FFI, zero-`unsafe` **KTX2** container parser/validator, **Zstd** level decompressor (via `std.compress.zstd`), and **UASTC / ETC1S (BasisLZ) 4×4 → RGBA8** transcoder (`namespace ktx`, `caps: []`, `0` WASM imports).
 
